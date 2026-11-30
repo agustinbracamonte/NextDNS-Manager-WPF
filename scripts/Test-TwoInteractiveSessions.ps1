@@ -133,7 +133,7 @@ public static class NextDnsInteractiveSessionExperimentNative
             blob = Marshal.AllocHGlobal(secret.Length);
             Marshal.Copy(secret, 0, blob, secret.Length);
             var credential = new Credential {
-                Type = 1, // CRED_TYPE_GENERIC, same store used for TERMSRV credentials.
+                Type = 2, // CRED_TYPE_DOMAIN_PASSWORD, consumed by Microsoft authentication packages.
                 TargetName = target,
                 UserName = user,
                 CredentialBlob = blob,
@@ -154,7 +154,7 @@ public static class NextDnsInteractiveSessionExperimentNative
 
     public static void DeleteRdpCredential(string targetName)
     {
-        if (!CredDelete(targetName, 1, 0))
+        if (!CredDelete(targetName, 2, 0))
         {
             int error = Marshal.GetLastWin32Error();
             if (error != 1168) throw new Win32Exception(error, "No se pudo borrar una credencial temporal de sesión.");
@@ -163,15 +163,18 @@ public static class NextDnsInteractiveSessionExperimentNative
 
     public static bool HasRdpCredential(string targetName)
     {
-        IntPtr credential;
-        if (CredRead(targetName, 1, 0, out credential))
+        foreach (uint type in new uint[] { 2, 1 })
         {
-            CredFree(credential);
-            return true;
+            IntPtr credential;
+            if (CredRead(targetName, type, 0, out credential))
+            {
+                CredFree(credential);
+                return true;
+            }
+            int error = Marshal.GetLastWin32Error();
+            if (error != 1168) throw new Win32Exception(error, "No se pudo comprobar el destino de credencial temporal.");
         }
-        int error = Marshal.GetLastWin32Error();
-        if (error == 1168) return false; // ERROR_NOT_FOUND
-        throw new Win32Exception(error, "No se pudo comprobar el destino de credencial temporal.");
+        return false;
     }
 }
 '@
