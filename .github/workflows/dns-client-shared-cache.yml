@@ -1,0 +1,39 @@
+name: Experimento de caché DNS entre cuentas Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shared-cache:
+    name: Resolver por defecto con dos cuentas efímeras
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publicar probe autocontenido antes de cambiar DNS
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientSharedCacheProbe'
+          dotnet publish tests/DnsClientSharedCacheProbe/DnsClientSharedCacheProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el probe aislado de caché DNS.' }
+      - name: Medir reutilización de caché entre cuentas locales efímeras
+        shell: pwsh
+        run: |
+          ./scripts/Test-DnsClientSharedCache.ps1 -ProbePath (Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientSharedCacheProbe\DnsClientSharedCacheProbe.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Falló el probe aislado de caché DNS.' }
+      - name: Limpiar binarios temporales
+        if: always()
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientSharedCacheProbe'))
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $prefix = $temp.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if ($root.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
