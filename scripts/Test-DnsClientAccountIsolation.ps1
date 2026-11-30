@@ -39,7 +39,8 @@ function Get-SafeExceptionCategory {
 function Get-SafeProbeCategory {
     param([string] $Path)
     if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'no_output' }
-    $lines = [IO.File]::ReadAllLines($Path)
+    try { $lines = [IO.File]::ReadAllLines($Path) }
+    catch { return 'unavailable' }
     if ($lines.Count -eq 0) { return 'none' }
     if ($lines.Count -ne 1) { return 'unrecognized' }
     if ($lines[0] -match '^DNSCLIENT-PROBE-FAIL category=(dnsapi_status|socket|access_denied|dnsapi_missing|architecture|invalid_dns_reply|invalid_argument|io|unexpected)(?:;dns_status=(-?\d+);query_status=(-?\d+))?$') {
@@ -74,15 +75,20 @@ function Write-SafeFailureDiagnostics {
             catch { $state = 'status_unavailable' }
         }
 
-        $stdoutLines = 0
-        if ($item.Stdout -and (Test-Path -LiteralPath $item.Stdout -PathType Leaf)) {
-            try { $stdoutLines = [IO.File]::ReadAllLines($item.Stdout).Count } catch { $stdoutLines = -1 }
+        $stdoutLines = 'not_read'
+        $received = 'not_read'
+        $probeCategory = 'not_collected'
+        if ($state -eq 'exited') {
+            if ($item.Stdout -and (Test-Path -LiteralPath $item.Stdout -PathType Leaf)) {
+                try { $stdoutLines = [IO.File]::ReadAllLines($item.Stdout).Count } catch { $stdoutLines = 'unavailable' }
+            }
+            if ($item.Log -and (Test-Path -LiteralPath $item.Log -PathType Leaf)) {
+                try { $received = [IO.File]::ReadAllLines($item.Log).Count } catch { $received = 'unavailable' }
+            }
+            if ($item.Role.StartsWith('client_', [StringComparison]::Ordinal)) {
+                $probeCategory = Get-SafeProbeCategory -Path $item.Stderr
+            }
         }
-        $received = 0
-        if ($item.Log -and (Test-Path -LiteralPath $item.Log -PathType Leaf)) {
-            try { $received = [IO.File]::ReadAllLines($item.Log).Count } catch { $received = -1 }
-        }
-        $probeCategory = Get-SafeProbeCategory -Path $item.Stderr
         Write-Host "DIAG process=$($item.Role) state=$state exit=$exitCode stdout_lines=$stdoutLines stderr_category=$probeCategory received_count=$received"
     }
 }

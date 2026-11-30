@@ -221,7 +221,7 @@ internal static class Program
         }
         finally
         {
-            if (records != IntPtr.Zero) DnsRecordListFree(records, DnsFreeRecordList);
+            if (records != IntPtr.Zero) DnsFree(records, DnsFreeRecordList);
             if (serverList != IntPtr.Zero) Marshal.FreeHGlobal(serverList);
             if (queryName != IntPtr.Zero) Marshal.FreeHGlobal(queryName);
         }
@@ -281,7 +281,9 @@ internal static class Program
     {
         public uint Version;
         public int QueryStatus;
+        public ulong QueryOptions;
         public IntPtr QueryRecords;
+        public IntPtr Reserved;
     }
 
     private sealed class DnsApiStatusException(int dnsStatus, int queryStatus) : Exception
@@ -294,5 +296,5 @@ internal static class Program
     private static extern int DnsQueryEx(ref DnsQueryRequest queryRequest, ref DnsQueryResult queryResults, IntPtr cancelHandle);
 
     [DllImport("dnsapi.dll", ExactSpelling = true)]
-    private static extern void DnsRecordListFree(IntPtr recordList, int freeType);
+    private static extern void DnsFree(IntPtr data, int freeType);
 }
