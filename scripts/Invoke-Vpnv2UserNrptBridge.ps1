@@ -17,7 +17,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$phase = 'preflight'
+$phase = 'system_identity'
 $outcome = "FAIL action=$($Operation.ToLowerInvariant()) phase=unhandled category=worker_failed"
 
 function Get-SafeCategory {
@@ -38,22 +38,30 @@ try {
     if (-not $identity.IsSystem) {
         throw [UnauthorizedAccessException]::new('SYSTEM context is required.')
     }
+
+    $phase = 'validate_sid'
     if ($UserSid -notmatch '^S-1-5-21-(?:\d+-){2}\d+-\d+$') {
         throw [ArgumentException]::new('The target SID is not a local user SID.')
     }
+
+    $phase = 'validate_profile_name'
     if ($ProfileName -notmatch '^[A-Za-z0-9-]{1,64}$') {
         throw [ArgumentException]::new('The profile name is outside the test format.')
     }
 
-    $phase = 'wmi_class'
+    $phase = 'wmi_class_lookup'
     $namespaceName = 'root\cimv2\mdm\dmmap'
     $className = 'MDM_VPNv2_01'
     $null = Get-CimClass -Namespace $namespaceName -ClassName $className -ErrorAction Stop
 
-    $phase = 'user_context'
+    $phase = 'create_cim_options'
     $options = New-Object Microsoft.Management.Infrastructure.Options.CimOperationOptions
+
+    $phase = 'set_user_context'
     $options.SetCustomOption('PolicyPlatformContext_PrincipalContext_Type', 'PolicyPlatform_UserContext', $false)
     $options.SetCustomOption('PolicyPlatformContext_PrincipalContext_Id', $UserSid, $false)
+
+    $phase = 'create_cim_session'
     $session = New-CimSession -ErrorAction Stop
     $parentId = './Vendor/MSFT/VPNv2'
 
@@ -65,7 +73,7 @@ try {
         $profileXml = [IO.File]::ReadAllText($XmlPath)
         $profileXml = $profileXml.Replace('&', '&amp;').Replace('<', '&lt;').Replace('>', '&gt;').Replace('"', '&quot;')
 
-        $phase = 'install_profile'
+        $phase = 'create_profile'
         $instance = New-Object Microsoft.Management.Infrastructure.CimInstance $className, $namespaceName
         $instance.CimInstanceProperties.Add([Microsoft.Management.Infrastructure.CimProperty]::Create('ParentID', $parentId, 'String', 'Key'))
         $instance.CimInstanceProperties.Add([Microsoft.Management.Infrastructure.CimProperty]::Create('InstanceID', $ProfileName, 'String', 'Key'))
@@ -74,10 +82,12 @@ try {
         $outcome = 'PASS action=install'
     }
     else {
-        $phase = 'remove_profile'
+        $phase = 'enumerate_profiles'
         $instances = @($session.EnumerateInstances($namespaceName, $className, $options) | Where-Object {
             $_.ParentID -eq $parentId -and $_.InstanceID -eq $ProfileName
         })
+
+        $phase = 'delete_profile'
         foreach ($instance in $instances) {
             $null = $session.DeleteInstance($namespaceName, $instance, $options)
         }

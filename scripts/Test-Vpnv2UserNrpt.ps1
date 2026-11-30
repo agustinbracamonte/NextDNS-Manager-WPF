@@ -16,7 +16,6 @@ $systemTaskName = $null
 $tempRoot = $null
 $tempRootCreated = $false
 $profileInstalled = $false
-$profileInstallAttempted = $false
 $dnsSnapshotBefore = $null
 $dnsSnapshotCaptured = $false
 $runnerTempPrefix = $null
@@ -47,9 +46,45 @@ function Get-SafeExceptionCategory {
         'FileNotFoundException' { 'input_missing' }
         'IOException' { 'io' }
         'SocketException' { 'socket' }
+        'TimeoutException' { 'timeout' }
         'InvalidOperationException' { 'invalid_operation' }
         default { 'unexpected' }
     }
+}
+
+function Test-AllowedSystemBridgeDiagnostic {
+    param(
+        [Parameter(Mandatory = $true)][string] $Subphase,
+        [Parameter(Mandatory = $true)][string] $Category
+    )
+    $allowedSubphases = @(
+        'create_task_action', 'register_task', 'start_task', 'wait_worker', 'worker', 'task_exit',
+        'system_identity', 'validate_sid', 'validate_profile_name', 'wmi_class_lookup',
+        'create_cim_options', 'set_user_context', 'create_cim_session', 'read_profile_xml',
+        'create_profile', 'enumerate_profiles', 'delete_profile'
+    )
+    $allowedCategories = @(
+        'access_denied', 'wmi_bridge', 'input_missing', 'invalid_argument', 'cim_api_unavailable',
+        'worker_failed', 'timeout', 'invalid_operation', 'unexpected', 'cmdlet_unavailable',
+        'io', 'task_failed', 'worker_result_missing', 'invalid_worker_result', 'task_exit_failed'
+    )
+    ($allowedSubphases -ccontains $Subphase) -and ($allowedCategories -ccontains $Category)
+}
+
+function Write-SystemBridgeDiagnostic {
+    param([Parameter(Mandatory = $true)][Exception] $Exception)
+
+    $subphase = 'worker'
+    $category = 'worker_failed'
+    if ($Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$') {
+        $candidatePhase = $Matches[1]
+        $candidateCategory = $Matches[2]
+        if (Test-AllowedSystemBridgeDiagnostic -Subphase $candidatePhase -Category $candidateCategory) {
+            $subphase = $candidatePhase
+            $category = $candidateCategory
+        }
+    }
+    Write-Host "DIAG phase=system_bridge_$subphase category=$category"
 }
 
 function Get-DnsAdapterSnapshot {
@@ -116,38 +151,55 @@ function Invoke-SystemBridgeWorker {
     $workerStderr = Join-Path $tempRoot "bridge-$($Operation.ToLowerInvariant()).stderr"
     Remove-Item -LiteralPath $workerResult, $workerStdout, $workerStderr -Force -ErrorAction SilentlyContinue
 
-    $powershellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $arguments = @(
-        '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-        '-File', $bridgeScriptPath,
-        '-Operation', $Operation,
-        '-UserSid', $UserSid,
-        '-ProfileName', $profileName,
-        '-XmlPath', $xmlPath,
-        '-ResultPath', $workerResult
-    )
-    $action = New-ScheduledTaskAction -Execute $powershellExe -Argument (($arguments | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join ' ')
-    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2)
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
     $taskName = "NextDnsVpnv2Nrpt-$runId"
-    $task = Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Force -ErrorAction Stop
-    $null = $task
-    $script:systemTaskName = $taskName
+    $taskRegistered = $false
+    $subphase = 'create_task_action'
     try {
+        $powershellExe = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
+        $arguments = @(
+            '-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+            '-File', $bridgeScriptPath,
+            '-Operation', $Operation,
+            '-UserSid', $UserSid,
+            '-ProfileName', $profileName,
+            '-XmlPath', $xmlPath,
+            '-ResultPath', $workerResult
+        )
+        $action = New-ScheduledTaskAction -Execute $powershellExe -Argument (($arguments | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join ' ')
+        $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(2)
+        $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+
+        $subphase = 'register_task'
+        $null = Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Force -ErrorAction Stop
+        $taskRegistered = $true
+        $script:systemTaskName = $taskName
+
+        $subphase = 'start_task'
         Start-ScheduledTask -TaskName $taskName -ErrorAction Stop
+
+        $subphase = 'wait_worker'
         $deadline = [DateTime]::UtcNow.AddSeconds(30)
         while ([DateTime]::UtcNow -lt $deadline -and -not (Test-Path -LiteralPath $workerResult -PathType Leaf)) {
             Start-Sleep -Milliseconds 200
         }
         if (-not (Test-Path -LiteralPath $workerResult -PathType Leaf)) {
-            throw [TimeoutException]::new('The SYSTEM WMI Bridge worker did not return a result.')
+            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=wait_worker category=worker_result_missing')
         }
 
+        $subphase = 'worker'
         $resultText = [IO.File]::ReadAllText($workerResult).Trim()
         if ($resultText -cne "PASS action=$($Operation.ToLowerInvariant())") {
-            throw [InvalidOperationException]::new("SYSTEM WMI Bridge worker reported failure: $resultText")
+            if ($resultText -cmatch '^FAIL action=(install|remove) phase=([a-z_]+) category=([a-z_]+)$' -and
+                (Test-AllowedSystemBridgeDiagnostic -Subphase $Matches[2] -Category $Matches[3])) {
+                throw [InvalidOperationException]::new("BRIDGE_DIAG phase=$($Matches[2]) category=$($Matches[3])")
+            }
+            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=worker category=invalid_worker_result')
         }
 
+        if ($Operation -eq 'Install') { $script:profileInstalled = $true }
+        else { $script:profileInstalled = $false }
+
+        $subphase = 'task_exit'
         $taskDeadline = [DateTime]::UtcNow.AddSeconds(10)
         do {
             $taskState = (Get-ScheduledTask -TaskName $taskName -ErrorAction Stop).State
@@ -155,16 +207,29 @@ function Invoke-SystemBridgeWorker {
             Start-Sleep -Milliseconds 200
         } while ([DateTime]::UtcNow -lt $taskDeadline)
         if ($taskState -ne 'Ready') {
-            throw [TimeoutException]::new('The SYSTEM WMI Bridge task did not exit cleanly.')
+            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=task_exit category=timeout')
         }
         $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop
         if ($taskInfo.LastTaskResult -ne 0) {
-            throw [InvalidOperationException]::new('The SYSTEM WMI Bridge task returned a nonzero process result.')
+            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=task_exit category=task_exit_failed')
         }
     }
+    catch {
+        if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$' -and
+            (Test-AllowedSystemBridgeDiagnostic -Subphase $Matches[1] -Category $Matches[2])) {
+            throw [InvalidOperationException]::new($_.Exception.Message)
+        }
+        $category = Get-SafeExceptionCategory -Exception $_.Exception
+        if (-not (Test-AllowedSystemBridgeDiagnostic -Subphase $subphase -Category $category)) {
+            $category = 'unexpected'
+        }
+        throw [InvalidOperationException]::new("BRIDGE_DIAG phase=$subphase category=$category")
+    }
     finally {
-        try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }
-        catch { $cleanupErrors.Add('No se pudo eliminar una tarea SYSTEM temporal.') }
+        if ($taskRegistered) {
+            try { Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue | Out-Null }
+            catch { $cleanupErrors.Add('No se pudo eliminar una tarea SYSTEM temporal.') }
+        }
         $script:systemTaskName = $null
     }
 }
@@ -364,13 +429,13 @@ try {
 }
 catch {
     $failed = $true
-    $category = Get-SafeExceptionCategory -Exception $_.Exception
-    if ($phase -match 'system|profile_system') { $category = 'system_or_wmi_bridge_unavailable' }
-    Write-Host "DIAG phase=$phase category=$category"
     if ($phase -match 'system|profile_system') {
-        Write-Host 'FAIL: SYSTEM/WMI Bridge no pudo operar con el SID objetivo; no hay fallback y no se imprimieron SID ni credenciales.'
+        Write-SystemBridgeDiagnostic -Exception $_.Exception
+        Write-Host 'FAIL: SYSTEM/WMI Bridge no completó la operación del SID objetivo; se omitieron SID, credenciales y el mensaje original.'
     }
     else {
+        $category = Get-SafeExceptionCategory -Exception $_.Exception
+        Write-Host "DIAG phase=$phase category=$category"
         Write-Host 'FAIL: el experimento VPNv2 per-user NRPT no se completó; no se imprimieron SID, credenciales ni detalles del runner.'
     }
 }
@@ -379,10 +444,25 @@ finally {
         try {
             $phase = 'cleanup_remove_profile'
             Invoke-SystemBridgeWorker -Operation Remove -UserSid $createdSids[0]
+            $profileInstalled = $false
+            $profileInstallAttempted = $false
             Write-Host 'PASS phase=cleanup_remove_profile'
         }
         catch {
-            $cleanupErrors.Add('No se pudo retirar el perfil VPNv2/NRPT temporal por WMI Bridge SYSTEM.')
+            if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$') {
+                $subphase = $Matches[1]
+                $category = $Matches[2]
+                if (Test-AllowedSystemBridgeDiagnostic -Subphase $subphase -Category $category) {
+                    Write-Host "DIAG phase=cleanup_system_bridge_$subphase category=$category"
+                }
+                else {
+                    Write-Host 'DIAG phase=cleanup_system_bridge_worker category=cleanup_failed'
+                }
+            }
+            else {
+                Write-Host 'DIAG phase=cleanup_system_bridge_worker category=cleanup_failed'
+            }
+            $cleanupErrors.Add('No se pudo confirmar la retirada del perfil VPNv2/NRPT temporal por WMI Bridge SYSTEM.')
         }
     }
 
