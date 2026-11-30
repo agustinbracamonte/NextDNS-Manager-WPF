@@ -11,6 +11,7 @@ $credentials = @{}
 $startedProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
 $serverProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
 $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+$diagnosticProcesses = [System.Collections.Generic.List[object]]::new()
 $tempRoot = $null
 $tempRootCreated = $false
 $dnsSnapshotBefore = $null
@@ -18,6 +19,73 @@ $dnsSnapshotCaptured = $false
 $failed = $false
 $runnerTempPath = $null
 $runnerTempPrefix = $null
+$phase = 'preflight'
+
+function Get-SafeExceptionCategory {
+    param([Parameter(Mandatory = $true)][Exception] $Exception)
+    switch ($Exception.GetType().Name) {
+        'SocketException' { 'socket' }
+        'Win32Exception' { 'win32' }
+        'UnauthorizedAccessException' { 'access_denied' }
+        'IOException' { 'io' }
+        'CommandNotFoundException' { 'command_unavailable' }
+        'ParameterBindingException' { 'parameter_binding' }
+        'InvalidOperationException' { 'invalid_operation' }
+        'ArgumentException' { 'invalid_argument' }
+        default { 'unexpected' }
+    }
+}
+
+function Get-SafeProbeCategory {
+    param([string] $Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return 'no_output' }
+    $lines = [IO.File]::ReadAllLines($Path)
+    if ($lines.Count -eq 0) { return 'none' }
+    if ($lines.Count -ne 1) { return 'unrecognized' }
+    if ($lines[0] -match '^DNSCLIENT-PROBE-FAIL category=(dnsapi_status|socket|access_denied|dnsapi_missing|architecture|invalid_dns_reply|invalid_argument|io|unexpected)(?:;dns_status=(-?\d+);query_status=(-?\d+))?$') {
+        if ($Matches[1] -eq 'dnsapi_status') {
+            return "dnsapi_status($($Matches[2]),$($Matches[3]))"
+        }
+        return $Matches[1]
+    }
+    'unrecognized'
+}
+
+function Write-SafeFailureDiagnostics {
+    param(
+        [Parameter(Mandatory = $true)][string] $FailedPhase,
+        [Parameter(Mandatory = $true)][Exception] $Exception
+    )
+
+    $category = Get-SafeExceptionCategory -Exception $Exception
+    Write-Host "DIAG phase=$FailedPhase category=$category"
+    foreach ($item in $diagnosticProcesses) {
+        $state = 'not_started'
+        $exitCode = 'na'
+        if ($item.Process) {
+            try {
+                $item.Process.Refresh()
+                if ($item.Process.HasExited) {
+                    $state = 'exited'
+                    $exitCode = [string]$item.Process.ExitCode
+                }
+                else { $state = 'running' }
+            }
+            catch { $state = 'status_unavailable' }
+        }
+
+        $stdoutLines = 0
+        if ($item.Stdout -and (Test-Path -LiteralPath $item.Stdout -PathType Leaf)) {
+            try { $stdoutLines = [IO.File]::ReadAllLines($item.Stdout).Count } catch { $stdoutLines = -1 }
+        }
+        $received = 0
+        if ($item.Log -and (Test-Path -LiteralPath $item.Log -PathType Leaf)) {
+            try { $received = [IO.File]::ReadAllLines($item.Log).Count } catch { $received = -1 }
+        }
+        $probeCategory = Get-SafeProbeCategory -Path $item.Stderr
+        Write-Host "DIAG process=$($item.Role) state=$state exit=$exitCode stdout_lines=$stdoutLines stderr_category=$probeCategory received_count=$received"
+    }
+}
 
 function Get-DnsAdapterSnapshot {
     $state = @(
@@ -102,6 +170,7 @@ function Wait-ForProcesses {
 }
 
 try {
+    $phase = 'runner_guard'
     if ($env:GITHUB_ACTIONS -ne 'true' -or
         $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
         [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
@@ -114,6 +183,7 @@ try {
         throw 'El runner debe tener permisos para crear cuentas locales temporales.'
     }
 
+    $phase = 'probe_path'
     $resolvedProbe = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $ProbePath -ErrorAction Stop).Path)
     $runnerTempPath = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
     $runnerTempPrefix = $runnerTempPath.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
@@ -122,9 +192,11 @@ try {
         throw 'El ejecutable de prueba no está en la carpeta temporal esperada.'
     }
 
+    $phase = 'dns_snapshot_before'
     $dnsSnapshotBefore = Get-DnsAdapterSnapshot
     $dnsSnapshotCaptured = $true
 
+    $phase = 'temp_workspace'
     $runId = [Guid]::NewGuid().ToString('N')
     $tempRoot = [IO.Path]::GetFullPath((Join-Path $runnerTempPath "nextdns-dnsclient-isolation-$runId"))
     if (-not $tempRoot.StartsWith($runnerTempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
@@ -134,6 +206,7 @@ try {
     New-Item -ItemType Directory -Path $tempRoot -ErrorAction Stop | Out-Null
     $tempRootCreated = $true
 
+    $phase = 'create_accounts'
     $suffix = $runId.Substring(0, 10)
     $userNames = @("ndci1_$suffix", "ndci2_$suffix")
     $labels = @('A', 'B')
@@ -181,17 +254,24 @@ try {
         }
     }
 
+    $phase = 'start_dns_servers'
     foreach ($server in $serverInfo) {
+        $diagnostic = [pscustomobject]@{ Role = "dns_server_$($server.Label)"; Process = $null; Stdout = $server.Stdout; Stderr = $server.Stderr; Log = $server.Log }
+        $diagnosticProcesses.Add($diagnostic)
         $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @(
             '--server', $server.Address, $server.Sentinel, $server.Ready, $server.Stop, $server.Log
         ) -StdoutPath $server.Stdout -StderrPath $server.Stderr
+        $diagnostic.Process = $process
         $serverProcesses.Add($process)
     }
 
+    $phase = 'wait_dns_server_ready'
     foreach ($server in $serverInfo) {
         $deadline = [DateTime]::UtcNow.AddSeconds(15)
         while (-not (Test-Path -LiteralPath $server.Ready) -and [DateTime]::UtcNow -lt $deadline) {
-            $serverProcess = @($serverProcesses | Where-Object { $_.Id -ne 0 })
+            $serverProcess = $serverProcesses[$server.Label -eq 'B' ? 1 : 0]
+            $serverProcess.Refresh()
+            if ($serverProcess.HasExited) { throw 'Un DNS falso finalizó antes de quedar listo.' }
             Start-Sleep -Milliseconds 200
         }
         if (-not (Test-Path -LiteralPath $server.Ready)) {
@@ -203,28 +283,35 @@ try {
     $stdoutPaths = @{}
     $stderrPaths = @{}
     $expectedSids = @{}
+    $phase = 'start_query_processes'
     foreach ($index in 0..1) {
         $label = $labels[$index]
         $server = $serverInfo[$index]
         $stdoutPaths[$label] = Join-Path $tempRoot "query-$label.stdout"
         $stderrPaths[$label] = Join-Path $tempRoot "query-$label.stderr"
         $expectedSids[$label] = $createdSids[$index]
+        $diagnostic = [pscustomobject]@{ Role = "client_$label"; Process = $null; Stdout = $stdoutPaths[$label]; Stderr = $stderrPaths[$label]; Log = $null }
+        $diagnosticProcesses.Add($diagnostic)
         $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @(
             '--query', $server.Address, $queryName, $server.Sentinel, '2'
         ) -StdoutPath $stdoutPaths[$label] -StderrPath $stderrPaths[$label] -Credential $credentials[$label]
+        $diagnostic.Process = $process
         $queryProcesses.Add($process)
         $startedProcesses.Add($process)
     }
 
+    $phase = 'wait_query_processes'
     Wait-ForProcesses -Processes $queryProcesses -TimeoutSeconds 45
     foreach ($process in $queryProcesses) {
         try { $process.WaitForExit() } catch { }
     }
 
+    $phase = 'query_exit_codes'
     if ($queryProcesses.Count -ne 2 -or @($queryProcesses | Where-Object { $_.ExitCode -ne 0 }).Count -gt 0) {
         throw 'Una cuenta no pudo completar sus consultas mediante DnsQueryEx.'
     }
 
+    $phase = 'verify_query_output'
     foreach ($index in 0..1) {
         $label = $labels[$index]
         $server = $serverInfo[$index]
@@ -238,6 +325,7 @@ try {
             throw 'Un proceso de consulta DNS de prueba produjo un error.'
         }
 
+        $phase = 'verify_received_count'
         $serverLog = @([IO.File]::ReadAllLines($server.Log) | Where-Object { $_ -ceq "qname=$queryName;type=A" -or $_.StartsWith("qname=$queryName;type=A;source=", [StringComparison]::Ordinal) })
         if ($serverLog.Count -lt 2) {
             throw 'El DNS falso no recibió las dos consultas de la cuenta asignada.'
@@ -250,9 +338,11 @@ try {
 }
 catch {
     $failed = $true
+    Write-SafeFailureDiagnostics -FailedPhase $phase -Exception $_.Exception
     Write-Host 'FAIL: no se pudo completar el probe aislado de DNS Client; se omitieron detalles del runner.'
 }
 finally {
+    $phase = 'cleanup'
     foreach ($server in $serverInfo) {
         try { Set-Content -LiteralPath $server.Stop -Value 'stop' -Encoding Ascii -ErrorAction SilentlyContinue }
         catch { }
@@ -309,6 +399,7 @@ finally {
     }
 
     if ($dnsSnapshotCaptured) {
+        $phase = 'dns_snapshot_after'
         try {
             $dnsSnapshotAfter = Get-DnsAdapterSnapshot
             if ($dnsSnapshotAfter -cne $dnsSnapshotBefore) {
@@ -341,6 +432,7 @@ finally {
 
 if ($cleanupErrors.Count -gt 0) {
     $failed = $true
+    Write-Host "DIAG phase=cleanup category=cleanup_failed count=$($cleanupErrors.Count)"
     Write-Host 'FAIL: la limpieza del runner descartable no quedó completa.'
 }
 

@@ -36,9 +36,28 @@ internal static class Program
             Console.Error.WriteLine("Usage: --server <loopback-ip> <answer-ip> <ready-file> <stop-file> <log-file> | --query <server-ip> <qname> <expected-ip> <count>");
             return 2;
         }
-        catch
+        catch (Exception exception)
         {
-            Console.Error.WriteLine("DNSCLIENT-PROBE-FAIL");
+            string category = exception switch
+            {
+                DnsApiStatusException => "dnsapi_status",
+                SocketException => "socket",
+                UnauthorizedAccessException => "access_denied",
+                DllNotFoundException => "dnsapi_missing",
+                BadImageFormatException => "architecture",
+                InvalidDataException => "invalid_dns_reply",
+                ArgumentException => "invalid_argument",
+                IOException => "io",
+                _ => "unexpected"
+            };
+            if (exception is DnsApiStatusException statusException)
+            {
+                Console.Error.WriteLine($"DNSCLIENT-PROBE-FAIL category={category};dns_status={statusException.DnsStatus};query_status={statusException.QueryStatus}");
+            }
+            else
+            {
+                Console.Error.WriteLine($"DNSCLIENT-PROBE-FAIL category={category}");
+            }
             return 1;
         }
     }
@@ -183,7 +202,7 @@ internal static class Program
             records = result.QueryRecords;
             if (status != 0 || result.QueryStatus != 0 || records == IntPtr.Zero)
             {
-                throw new InvalidOperationException($"DnsQueryEx returned status {status}/{result.QueryStatus}.");
+                throw new DnsApiStatusException(status, result.QueryStatus);
             }
 
             for (IntPtr record = records; record != IntPtr.Zero; record = Marshal.ReadIntPtr(record))
@@ -263,6 +282,12 @@ internal static class Program
         public uint Version;
         public int QueryStatus;
         public IntPtr QueryRecords;
+    }
+
+    private sealed class DnsApiStatusException(int dnsStatus, int queryStatus) : Exception
+    {
+        public int DnsStatus { get; } = dnsStatus;
+        public int QueryStatus { get; } = queryStatus;
     }
 
     [DllImport("dnsapi.dll", ExactSpelling = true)]
