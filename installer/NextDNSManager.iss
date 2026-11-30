@@ -1,5 +1,5 @@
 #define MyAppName "NextDNS Manager"
-#define MyAppVersion "2.3.3"
+#define MyAppVersion "2.3.4"
 #define MyAppPublisher "Agustín Bracamonte"
 #define MyAppExeName "NextDNSModernWPF.exe"
 
@@ -37,7 +37,7 @@ OutputBaseFilename=NextDNS-Manager-{#MyAppVersion}-Setup-x64
 Compression=lzma2/ultra64
 SolidCompression=yes
 SetupLogging=yes
-VersionInfoVersion=2.3.3.0
+VersionInfoVersion=2.3.4.0
 VersionInfoCompany={#MyAppPublisher}
 VersionInfoDescription=NextDNS Manager Installer
 VersionInfoProductName={#MyAppName}
@@ -419,6 +419,44 @@ begin
   end;
 end;
 
+{ A missing binary can be repaired only when the existing SCM registration
+  matches our exact location and the service is already stopped. Do not delete
+  the service, DNS snapshot, CLI, or protected policy during this recovery. }
+function CanRepairStoppedBrokerWithoutBinary(): Boolean;
+var
+  Locator, Services, Matches, Service, Processes, Process: Variant;
+  ProcessIndex: Integer;
+  ExpectedPath, ImagePath, AccountName: String;
+begin
+  Result := False;
+  ExpectedPath := ExpandConstant('{app}\service\NextDNSManager.Service.exe');
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\NextDNSManagerBroker', 'ImagePath', ImagePath) then Exit;
+  ImagePath := Trim(ImagePath);
+  if (CompareText(ImagePath, ExpectedPath) <> 0) and
+     (CompareText(ImagePath, '"' + ExpectedPath + '"') <> 0) then Exit;
+  if not RegQueryStringValue(HKLM, 'SYSTEM\CurrentControlSet\Services\NextDNSManagerBroker', 'ObjectName', AccountName) then Exit;
+  if CompareText(Trim(AccountName), 'LocalSystem') <> 0 then Exit;
+  Locator := CreateOleObject('WbemScripting.SWbemLocator');
+  Services := Locator.ConnectServer('.', 'root\CIMV2');
+  Matches := Services.ExecQuery('SELECT State, PathName, StartName FROM Win32_Service WHERE Name = ''NextDNSManagerBroker''');
+  if Matches.Count <> 1 then Exit;
+  Service := Matches.ItemIndex(0);
+  if VarIsNull(Service.State) or VarIsNull(Service.PathName) or VarIsNull(Service.StartName) then Exit;
+  if CompareText(Service.State, 'Stopped') <> 0 then Exit;
+  ImagePath := Trim(Service.PathName);
+  if (CompareText(ImagePath, ExpectedPath) <> 0) and
+     (CompareText(ImagePath, '"' + ExpectedPath + '"') <> 0) then Exit;
+  if CompareText(Service.StartName, 'LocalSystem') <> 0 then Exit;
+  Processes := Services.ExecQuery('SELECT ExecutablePath FROM Win32_Process WHERE Name = ''NextDNSManager.Service.exe''');
+  for ProcessIndex := 0 to Processes.Count - 1 do
+  begin
+    Process := Processes.ItemIndex(ProcessIndex);
+    if VarIsNull(Process.ExecutablePath) then Exit;
+    if CompareText(Process.ExecutablePath, ExpectedPath) = 0 then Exit;
+  end;
+  Result := True;
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   ResultCode: Integer;
@@ -449,15 +487,24 @@ begin
   begin
     if not FileExists(ExpandConstant('{app}\service\NextDNSManager.Service.exe')) then
     begin
-      Result := CustomMessage('BrokerExecutableMissing');
-      Exit;
+      try
+        if not CanRepairStoppedBrokerWithoutBinary() then
+          Result := CustomMessage('BrokerExecutableMissing');
+      except
+        Result := CustomMessage('BrokerExecutableMissing');
+      end;
+      if Result <> '' then Exit;
+      Log('Repairing a stopped broker with its expected registration and missing executable.');
     end;
-    if not Exec(ExpandConstant('{app}\service\NextDNSManager.Service.exe'), '--stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
-      Result := CustomMessage('CouldNotStopBroker')
-    else if ResultCode <> 0 then
-      Result := CustomMessage('BrokerCloseNotConfirmed');
-    if Result <> '' then Exit;
-    PreviousBrokerStopped := True;
+    if FileExists(ExpandConstant('{app}\service\NextDNSManager.Service.exe')) then
+    begin
+      if not Exec(ExpandConstant('{app}\service\NextDNSManager.Service.exe'), '--stop', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+        Result := CustomMessage('CouldNotStopBroker')
+      else if ResultCode <> 0 then
+        Result := CustomMessage('BrokerCloseNotConfirmed');
+      if Result <> '' then Exit;
+      PreviousBrokerStopped := True;
+    end;
   end;
 
   if PreviousApplicationExisted then
