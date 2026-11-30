@@ -1,0 +1,41 @@
+name: Procesos DNS con credenciales de dos usuarios
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  user-processes:
+    name: Consulta DoH con dos cuentas locales
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publicar probe de consola autocontenido
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'NextDnsUserScopedDohProbe'
+          dotnet publish prototypes/UserScopedDohProbe/UserScopedDohProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el probe de prueba.' }
+      - name: Consultar DoH desde dos cuentas locales
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'NextDnsUserScopedDohProbe\UserScopedDohProbe.exe'
+          ./scripts/Test-UserScopedDohProcesses.ps1 -ProbePath $probe
+          if ($LASTEXITCODE -ne 0) { throw 'Falló la prueba de procesos DNS por usuario.' }
+      - name: Limpiar artefacto temporal
+        if: always()
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'NextDnsUserScopedDohProbe'))
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $prefix = $temp.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if ($root.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+              (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
