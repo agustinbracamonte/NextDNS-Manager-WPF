@@ -52,6 +52,62 @@ function Get-SafeExceptionCategory {
     }
 }
 
+function Get-SafeExceptionDetails {
+    param([Parameter(Mandatory = $true)][Exception] $Exception)
+
+    $allowedTypes = @(
+        'ArgumentException', 'CimException', 'COMException', 'FileNotFoundException',
+        'IOException', 'InvalidOperationException', 'ManagementException', 'MethodException',
+        'MethodInvocationException', 'ObjectNotFoundException', 'PSInvalidOperationException',
+        'ParameterBindingException', 'TypeLoadException', 'UnauthorizedAccessException',
+        'Win32Exception'
+    )
+    $chain = [System.Collections.Generic.List[Exception]]::new()
+    $current = $Exception
+    for ($depth = 0; $null -ne $current -and $depth -lt 8; $depth++) {
+        $chain.Add($current)
+        $current = $current.InnerException
+    }
+
+    $outerName = $chain[0].GetType().Name
+    $root = $chain[$chain.Count - 1]
+    $rootName = $root.GetType().Name
+    if ($allowedTypes -cnotcontains $outerName) { $outerName = 'Other' }
+    if ($allowedTypes -cnotcontains $rootName) { $rootName = 'Other' }
+    $unsignedHResult = [uint32]([int64]$root.HResult -band 4294967295L)
+    [pscustomobject]@{
+        ExceptionType = $outerName
+        RootType = $rootName
+        HResult = ('0x{0:X8}' -f $unsignedHResult)
+    }
+}
+
+function Test-SafeExceptionDetails {
+    param(
+        [Parameter(Mandatory = $true)][string] $ExceptionType,
+        [Parameter(Mandatory = $true)][string] $RootType,
+        [Parameter(Mandatory = $true)][string] $HResult
+    )
+    $allowedTypes = @(
+        'ArgumentException', 'CimException', 'COMException', 'FileNotFoundException',
+        'IOException', 'InvalidOperationException', 'ManagementException', 'MethodException',
+        'MethodInvocationException', 'ObjectNotFoundException', 'Other', 'PSInvalidOperationException',
+        'ParameterBindingException', 'TypeLoadException', 'UnauthorizedAccessException',
+        'Win32Exception'
+    )
+    ($allowedTypes -ccontains $ExceptionType) -and
+        ($allowedTypes -ccontains $RootType) -and
+        ($HResult -cmatch '^0x[0-9A-F]{8}$')
+}
+
+function New-SystemBridgeDiagnosticMarker {
+    param(
+        [Parameter(Mandatory = $true)][string] $Subphase,
+        [Parameter(Mandatory = $true)][string] $Category
+    )
+    "BRIDGE_DIAG phase=$Subphase category=$Category exception=Other root=Other hresult=0x00000000"
+}
+
 function Test-AllowedSystemBridgeDiagnostic {
     param(
         [Parameter(Mandatory = $true)][string] $Subphase,
@@ -76,15 +132,25 @@ function Write-SystemBridgeDiagnostic {
 
     $subphase = 'worker'
     $category = 'worker_failed'
-    if ($Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$') {
+    $exceptionType = 'Other'
+    $rootType = 'Other'
+    $hresult = '0x00000000'
+    if ($Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+) exception=([A-Za-z][A-Za-z0-9]*) root=([A-Za-z][A-Za-z0-9]*) hresult=(0x[0-9A-F]{8})$') {
         $candidatePhase = $Matches[1]
         $candidateCategory = $Matches[2]
-        if (Test-AllowedSystemBridgeDiagnostic -Subphase $candidatePhase -Category $candidateCategory) {
+        $candidateExceptionType = $Matches[3]
+        $candidateRootType = $Matches[4]
+        $candidateHResult = $Matches[5]
+        if ((Test-AllowedSystemBridgeDiagnostic -Subphase $candidatePhase -Category $candidateCategory) -and
+            (Test-SafeExceptionDetails -ExceptionType $candidateExceptionType -RootType $candidateRootType -HResult $candidateHResult)) {
             $subphase = $candidatePhase
             $category = $candidateCategory
+            $exceptionType = $candidateExceptionType
+            $rootType = $candidateRootType
+            $hresult = $candidateHResult
         }
     }
-    Write-Host "DIAG phase=system_bridge_$subphase category=$category"
+    Write-Host "DIAG phase=system_bridge_$subphase category=$category exception=$exceptionType root=$rootType hresult=$hresult"
 }
 
 function Get-DnsAdapterSnapshot {
@@ -183,17 +249,27 @@ function Invoke-SystemBridgeWorker {
             Start-Sleep -Milliseconds 200
         }
         if (-not (Test-Path -LiteralPath $workerResult -PathType Leaf)) {
-            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=wait_worker category=worker_result_missing')
+            throw [InvalidOperationException]::new((New-SystemBridgeDiagnosticMarker -Subphase 'wait_worker' -Category 'worker_result_missing'))
         }
 
         $subphase = 'worker'
         $resultText = [IO.File]::ReadAllText($workerResult).Trim()
         if ($resultText -cne "PASS action=$($Operation.ToLowerInvariant())") {
-            if ($resultText -cmatch '^FAIL action=(install|remove) phase=([a-z_]+) category=([a-z_]+)$' -and
-                (Test-AllowedSystemBridgeDiagnostic -Subphase $Matches[2] -Category $Matches[3])) {
-                throw [InvalidOperationException]::new("BRIDGE_DIAG phase=$($Matches[2]) category=$($Matches[3])")
+            if ($resultText -cmatch '^FAIL action=(install|remove) phase=([a-z_]+) category=([a-z_]+) exception=([A-Za-z][A-Za-z0-9]*) root=([A-Za-z][A-Za-z0-9]*) hresult=(0x[0-9A-F]{8})$') {
+                $failureAction = $Matches[1]
+                $failurePhase = $Matches[2]
+                $failureCategory = $Matches[3]
+                $failureExceptionType = $Matches[4]
+                $failureRootType = $Matches[5]
+                $failureHResult = $Matches[6]
+                if ($failureAction -ceq $Operation.ToLowerInvariant() -and
+                    (Test-AllowedSystemBridgeDiagnostic -Subphase $failurePhase -Category $failureCategory) -and
+                    (Test-SafeExceptionDetails -ExceptionType $failureExceptionType -RootType $failureRootType -HResult $failureHResult)) {
+                    $marker = "BRIDGE_DIAG phase=$failurePhase category=$failureCategory exception=$failureExceptionType root=$failureRootType hresult=$failureHResult"
+                    throw [InvalidOperationException]::new($marker)
+                }
             }
-            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=worker category=invalid_worker_result')
+            throw [InvalidOperationException]::new((New-SystemBridgeDiagnosticMarker -Subphase 'worker' -Category 'invalid_worker_result'))
         }
 
         if ($Operation -eq 'Install') { $script:profileInstalled = $true }
@@ -207,23 +283,32 @@ function Invoke-SystemBridgeWorker {
             Start-Sleep -Milliseconds 200
         } while ([DateTime]::UtcNow -lt $taskDeadline)
         if ($taskState -ne 'Ready') {
-            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=task_exit category=timeout')
+            throw [InvalidOperationException]::new((New-SystemBridgeDiagnosticMarker -Subphase 'task_exit' -Category 'timeout'))
         }
         $taskInfo = Get-ScheduledTaskInfo -TaskName $taskName -ErrorAction Stop
         if ($taskInfo.LastTaskResult -ne 0) {
-            throw [InvalidOperationException]::new('BRIDGE_DIAG phase=task_exit category=task_exit_failed')
+            throw [InvalidOperationException]::new((New-SystemBridgeDiagnosticMarker -Subphase 'task_exit' -Category 'task_exit_failed'))
         }
     }
     catch {
-        if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$' -and
-            (Test-AllowedSystemBridgeDiagnostic -Subphase $Matches[1] -Category $Matches[2])) {
-            throw [InvalidOperationException]::new($_.Exception.Message)
+        if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+) exception=([A-Za-z][A-Za-z0-9]*) root=([A-Za-z][A-Za-z0-9]*) hresult=(0x[0-9A-F]{8})$') {
+            $markerPhase = $Matches[1]
+            $markerCategory = $Matches[2]
+            $markerExceptionType = $Matches[3]
+            $markerRootType = $Matches[4]
+            $markerHResult = $Matches[5]
+            if ((Test-AllowedSystemBridgeDiagnostic -Subphase $markerPhase -Category $markerCategory) -and
+                (Test-SafeExceptionDetails -ExceptionType $markerExceptionType -RootType $markerRootType -HResult $markerHResult)) {
+                $safeMarker = "BRIDGE_DIAG phase=$markerPhase category=$markerCategory exception=$markerExceptionType root=$markerRootType hresult=$markerHResult"
+                throw [InvalidOperationException]::new($safeMarker)
+            }
         }
         $category = Get-SafeExceptionCategory -Exception $_.Exception
         if (-not (Test-AllowedSystemBridgeDiagnostic -Subphase $subphase -Category $category)) {
             $category = 'unexpected'
         }
-        throw [InvalidOperationException]::new("BRIDGE_DIAG phase=$subphase category=$category")
+        $details = Get-SafeExceptionDetails -Exception $_.Exception
+        throw [InvalidOperationException]::new("BRIDGE_DIAG phase=$subphase category=$category exception=$($details.ExceptionType) root=$($details.RootType) hresult=$($details.HResult)")
     }
     finally {
         if ($taskRegistered) {
@@ -449,11 +534,15 @@ finally {
             Write-Host 'PASS phase=cleanup_remove_profile'
         }
         catch {
-            if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+)$') {
+            if ($_.Exception.Message -cmatch '^BRIDGE_DIAG phase=([a-z_]+) category=([a-z_]+) exception=([A-Za-z][A-Za-z0-9]*) root=([A-Za-z][A-Za-z0-9]*) hresult=(0x[0-9A-F]{8})$') {
                 $subphase = $Matches[1]
                 $category = $Matches[2]
-                if (Test-AllowedSystemBridgeDiagnostic -Subphase $subphase -Category $category) {
-                    Write-Host "DIAG phase=cleanup_system_bridge_$subphase category=$category"
+                $exceptionType = $Matches[3]
+                $rootType = $Matches[4]
+                $hresult = $Matches[5]
+                if ((Test-AllowedSystemBridgeDiagnostic -Subphase $subphase -Category $category) -and
+                    (Test-SafeExceptionDetails -ExceptionType $exceptionType -RootType $rootType -HResult $hresult)) {
+                    Write-Host "DIAG phase=cleanup_system_bridge_$subphase category=$category exception=$exceptionType root=$rootType hresult=$hresult"
                 }
                 else {
                     Write-Host 'DIAG phase=cleanup_system_bridge_worker category=cleanup_failed'

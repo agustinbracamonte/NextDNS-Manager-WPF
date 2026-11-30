@@ -33,6 +33,36 @@ function Get-SafeCategory {
     }
 }
 
+function Get-SafeExceptionDetails {
+    param([Parameter(Mandatory = $true)][Exception] $Exception)
+
+    $allowedTypes = @(
+        'ArgumentException', 'CimException', 'COMException', 'FileNotFoundException',
+        'IOException', 'InvalidOperationException', 'ManagementException', 'MethodException',
+        'MethodInvocationException', 'ObjectNotFoundException', 'PSInvalidOperationException',
+        'ParameterBindingException', 'TypeLoadException', 'UnauthorizedAccessException',
+        'Win32Exception'
+    )
+    $chain = [System.Collections.Generic.List[Exception]]::new()
+    $current = $Exception
+    for ($depth = 0; $null -ne $current -and $depth -lt 8; $depth++) {
+        $chain.Add($current)
+        $current = $current.InnerException
+    }
+
+    $outerName = $chain[0].GetType().Name
+    $root = $chain[$chain.Count - 1]
+    $rootName = $root.GetType().Name
+    if ($allowedTypes -cnotcontains $outerName) { $outerName = 'Other' }
+    if ($allowedTypes -cnotcontains $rootName) { $rootName = 'Other' }
+    $unsignedHResult = [uint32]([int64]$root.HResult -band 4294967295L)
+    [pscustomobject]@{
+        ExceptionType = $outerName
+        RootType = $rootName
+        HResult = ('0x{0:X8}' -f $unsignedHResult)
+    }
+}
+
 try {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     if (-not $identity.IsSystem) {
@@ -96,7 +126,8 @@ try {
 }
 catch {
     $category = Get-SafeCategory -Exception $_.Exception
-    $outcome = "FAIL action=$($Operation.ToLowerInvariant()) phase=$phase category=$category"
+    $details = Get-SafeExceptionDetails -Exception $_.Exception
+    $outcome = "FAIL action=$($Operation.ToLowerInvariant()) phase=$phase category=$category exception=$($details.ExceptionType) root=$($details.RootType) hresult=$($details.HResult)"
 }
 finally {
     if ($session) {
