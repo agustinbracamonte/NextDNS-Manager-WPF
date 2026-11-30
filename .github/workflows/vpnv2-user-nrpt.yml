@@ -1,0 +1,39 @@
+name: Experimento aislado VPNv2 User + NRPT
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  vpnv2-user-nrpt:
+    name: Perfil VPNv2 per-user con NRPT persistente
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publicar DNS falso de loopback
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'NextDnsVpnv2NrptProbe'
+          dotnet publish tests/DnsClientIsolationProbe/DnsClientIsolationProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el servidor DNS falso de loopback.' }
+      - name: Instalar, comprobar y limpiar perfil de usuario
+        shell: pwsh
+        run: |
+          ./scripts/Test-Vpnv2UserNrpt.ps1 -DnsStubPath (Join-Path $env:RUNNER_TEMP 'NextDnsVpnv2NrptProbe\DnsClientIsolationProbe.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Falló el experimento VPNv2 User + NRPT.' }
+      - name: Limpiar herramienta temporal
+        if: always()
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'NextDnsVpnv2NrptProbe'))
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $prefix = $temp.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if ($root.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
