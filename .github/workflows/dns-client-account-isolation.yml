@@ -1,0 +1,39 @@
+name: Probe aislado del DNS Client de Windows
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  dns-client-loopback:
+    name: DnsQueryEx bajo dos cuentas locales
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publicar probe autocontenido
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientIsolationProbe'
+          dotnet publish tests/DnsClientIsolationProbe/DnsClientIsolationProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el probe de DNS Client.' }
+      - name: Consultar DNS falsos de loopback desde dos SID
+        shell: pwsh
+        run: |
+          ./scripts/Test-DnsClientAccountIsolation.ps1 -ProbePath (Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientIsolationProbe\DnsClientIsolationProbe.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Falló el probe de aislamiento de DNS Client.' }
+      - name: Limpiar artefacto temporal
+        if: always()
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'NextDnsDnsClientIsolationProbe'))
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $prefix = $temp.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if ($root.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }
