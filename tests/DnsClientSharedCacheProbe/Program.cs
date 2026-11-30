@@ -36,6 +36,8 @@ internal static class Program
         {
             string category = exception switch
             {
+                SocketException addressInUseException when addressInUseException.SocketErrorCode == SocketError.AddressAlreadyInUse => "udp53_address_in_use",
+                SocketException accessDeniedException when accessDeniedException.SocketErrorCode == SocketError.AccessDenied => "udp53_access_denied",
                 SocketException => "socket",
                 UnauthorizedAccessException => "access_denied",
                 InvalidDataException => "invalid_dns_reply",
@@ -56,7 +58,9 @@ internal static class Program
             throw new ArgumentException("The probe accepts only a reserved .invalid name.");
         }
 
-        using var server = new UdpClient(new IPEndPoint(IPAddress.Loopback, 53));
+        using var server = new UdpClient(AddressFamily.InterNetwork);
+        server.ExclusiveAddressUse = true;
+        server.Client.Bind(new IPEndPoint(IPAddress.Loopback, 53));
         server.Client.ReceiveTimeout = 250;
         Directory.CreateDirectory(Path.GetDirectoryName(readyFile)!);
         File.WriteAllText(readyFile, "ready", Encoding.ASCII);

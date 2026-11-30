@@ -22,6 +22,7 @@ $runnerTempPath = $null
 $runnerTempPrefix = $null
 $serverFiles = $null
 $probeResult = 'inconclusive'
+$failureCategory = $null
 
 function ConvertTo-CanonicalAddressList {
     param([AllowNull()][string[]] $Values)
@@ -140,6 +141,66 @@ function Get-OtherUpAdaptersWithDns {
             Where-Object { [int]$_.InterfaceIndex -in $upIndices -and @($_.ServerAddresses).Count -gt 0 } |
             Select-Object -ExpandProperty InterfaceIndex -Unique
     )
+}
+
+function Get-Udp53ConflictCategory {
+    param([object[]] $Endpoints)
+    $hasWildcard = $false
+    $hasTargetLoopback = $false
+    foreach ($endpoint in $Endpoints) {
+        $address = $null
+        try { $address = [Net.IPAddress]::Parse([string]$endpoint.LocalAddress) }
+        catch { continue }
+        if ($address.IsIPv4MappedToIPv6) { $address = $address.MapToIPv4() }
+        if ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) {
+            if ($address.Equals([Net.IPAddress]::Any)) { $hasWildcard = $true }
+            elseif ($address.Equals([Net.IPAddress]::Loopback)) { $hasTargetLoopback = $true }
+        }
+    }
+    if ($hasWildcard) { return 'udp53_ipv4_wildcard_in_use' }
+    if ($hasTargetLoopback) { return 'udp53_loopback_in_use' }
+    return $null
+}
+
+function Get-SafeProbeFailureCategory {
+    param([string] $Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
+    try { $lines = [IO.File]::ReadAllLines($Path) }
+    catch { return $null }
+    if ($lines.Count -ne 1) { return $null }
+    if ($lines[0] -match '^DNS-CACHE-PROBE-FAIL category=(udp53_address_in_use|udp53_access_denied|socket|access_denied|invalid_dns_reply|invalid_argument|io|unexpected)$') {
+        switch ($Matches[1]) {
+            'udp53_address_in_use' { return 'udp53_bind_address_in_use' }
+            'udp53_access_denied' { return 'udp53_bind_access_denied' }
+            'socket' { return 'udp53_bind_socket_error' }
+            'access_denied' { return 'probe_access_denied' }
+            'invalid_dns_reply' { return 'invalid_dns_reply' }
+            'invalid_argument' { return 'invalid_argument' }
+            'io' { return 'probe_io_error' }
+            default { return 'probe_unexpected_error' }
+        }
+    }
+    return $null
+}
+
+function Get-SafeExceptionCategory {
+    param([Exception] $Exception)
+    if ($Exception -is [Net.Sockets.SocketException]) {
+        switch ($Exception.SocketErrorCode) {
+            ([Net.Sockets.SocketError]::AddressAlreadyInUse) { return 'udp53_bind_address_in_use' }
+            ([Net.Sockets.SocketError]::AccessDenied) { return 'udp53_bind_access_denied' }
+            default { return 'socket_error' }
+        }
+    }
+    switch ($Exception.GetType().Name) {
+        'UnauthorizedAccessException' { 'access_denied' }
+        'IOException' { 'io_error' }
+        'CommandNotFoundException' { 'command_unavailable' }
+        'InvalidOperationException' { 'invalid_operation' }
+        'ArgumentException' { 'invalid_argument' }
+        'RuntimeException' { 'operation_failed' }
+        default { 'unexpected' }
+    }
 }
 
 function Invoke-Netsh {
@@ -281,7 +342,9 @@ try {
     $allDnsBefore = Get-AllIpv4DnsSnapshot
 
     $phase = 'server_port'
-    if (@(Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue).Count -gt 0) { throw 'loopback_dns_port_in_use' }
+    $udp53Endpoints = @(Get-NetUDPEndpoint -LocalPort 53 -ErrorAction SilentlyContinue)
+    $failureCategory = Get-Udp53ConflictCategory -Endpoints $udp53Endpoints
+    if ($failureCategory) { throw 'loopback_dns_port_conflict' }
 
     $phase = 'temp_workspace'
     $runId = [Guid]::NewGuid().ToString('N')
@@ -336,10 +399,18 @@ try {
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     while (-not (Test-Path -LiteralPath $serverFiles.Ready) -and [DateTime]::UtcNow -lt $deadline) {
         $serverProcess.Refresh()
-        if ($serverProcess.HasExited) { throw 'fake_dns_server_failed_to_start' }
+        if ($serverProcess.HasExited) {
+            $failureCategory = Get-SafeProbeFailureCategory -Path $serverFiles.Stderr
+            throw 'fake_dns_server_failed_to_start'
+        }
         Start-Sleep -Milliseconds 200
     }
-    if (-not (Test-Path -LiteralPath $serverFiles.Ready)) { throw 'fake_dns_server_ready_timeout' }
+    if (-not (Test-Path -LiteralPath $serverFiles.Ready)) {
+        $serverProcess.Refresh()
+        if ($serverProcess.HasExited) { $failureCategory = Get-SafeProbeFailureCategory -Path $serverFiles.Stderr }
+        if (-not $failureCategory) { $failureCategory = 'fake_dns_ready_timeout' }
+        throw 'fake_dns_server_ready_timeout'
+    }
 
     $phase = 'set_temporary_ipv4_dns'
     $dnsMutationAttempted = $true
@@ -398,7 +469,7 @@ try {
 }
 catch {
     $failed = $true
-    $category = $_.Exception.GetType().Name
+    $category = if ($failureCategory) { $failureCategory } else { Get-SafeExceptionCategory -Exception $_.Exception }
     Write-Host "DIAG phase=$phase category=$category"
     Write-Host 'FAIL: el experimento de caché DNS no pudo completar o validar esta ejecución.'
 }
