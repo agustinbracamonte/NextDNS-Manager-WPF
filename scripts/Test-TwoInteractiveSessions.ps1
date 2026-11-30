@@ -202,14 +202,14 @@ function Wait-ForActiveSession([string] $userName, [int] $timeoutSeconds = 45) {
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
     $observed = @([NextDnsInteractiveSessionExperimentNative]::GetSessions())
-    Write-Output ("Diagnóstico de laboratorio: sesiones enumeradas={0}; estados={1}." -f $observed.Count, (($observed | ForEach-Object { $_.State }) -join ','))
+    Write-Host ("Diagnóstico de laboratorio: sesiones enumeradas={0}; estados={1}." -f $observed.Count, (($observed | ForEach-Object { $_.State }) -join ','))
     foreach ($client in $clientProcesses) {
         $client.Refresh()
-        if ($client.HasExited) { Write-Output ("Cliente RDP terminó; código={0}." -f $client.ExitCode) }
-        else { Write-Output 'Cliente RDP sigue abierto sin sesión confirmada.' }
+        if ($client.HasExited) { Write-Host ("Cliente RDP terminó; código={0}." -f $client.ExitCode) }
+        else { Write-Host 'Cliente RDP sigue abierto sin sesión confirmada.' }
     }
     Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; StartTime=(Get-Date).AddMinutes(-3) } -MaxEvents 12 -ErrorAction SilentlyContinue |
-        ForEach-Object { Write-Output ("Evento de sesiones: ID={0}; nivel={1}." -f $_.Id, $_.Level) }
+        ForEach-Object { Write-Host ("Evento de sesiones: ID={0}; nivel={1}." -f $_.Id, $_.Level) }
     throw 'No apareció una sesión RDP activa para una de las cuentas temporales.'
 }
 
