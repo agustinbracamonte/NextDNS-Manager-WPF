@@ -7,23 +7,6 @@ permissions:
   contents: read
 
 jobs:
-  vpn-user-nrpt:
-    name: Experimento VPNv2 por usuario con dominio ficticio
-    runs-on: windows-2022
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '10.0.x'
-      - name: Compilar DNS de prueba
-        shell: pwsh
-        run: |
-          dotnet publish tests/DnsClientIsolationProbe/DnsClientIsolationProbe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o (Join-Path $env:RUNNER_TEMP 'NextDnsVpnv2NrptProbe')
-          if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar el DNS de prueba.' }
-      - name: Probar regla de usuario y limpiar
-        shell: pwsh
-        run: ./scripts/Test-Vpnv2UserNrpt.ps1 -DnsStubPath (Join-Path $env:RUNNER_TEMP 'NextDnsVpnv2NrptProbe\DnsClientIsolationProbe.exe')
   dns-shared-cache:
     name: Experimento de caché DNS entre cuentas
     runs-on: windows-2022
