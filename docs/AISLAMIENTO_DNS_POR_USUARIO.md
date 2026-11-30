@@ -15,6 +15,26 @@ los DNS. Si una restauración falla, conserva la copia. La restauración actual
 puede sobrescribir ajustes cambiados posteriormente por otra sesión o política.
 Una copia histórica no acredita por sí sola la propiedad actual del DNS.
 
+## Comparación con el cliente oficial de Windows
+
+El instalador oficial estable `NextDNSSetup-3.0.13.exe`, inspeccionado sin
+ejecutarlo ni instalarlo, contiene `NextDNSEngine.sys`, su archivo INF y un
+catálogo de firma. El INF declara clase `WFPCALLOUTS`, un servicio de driver
+kernel y dependencia de BFE. Las tres variantes inspeccionadas del driver
+estaban firmadas digitalmente; sus catálogos tenían firma válida de Microsoft
+Windows Hardware Compatibility Publisher. Es un mecanismo diferente al CLI
+`nextdns.exe` empleado por Manager, que configura DNS en las interfaces.
+
+Esta inspección estática confirma la presencia de un controlador WFP, pero
+**no demuestra** si el cliente oficial distingue el usuario que originó cada
+consulta, si separa sesiones simultáneas, ni cómo interactúa con la caché
+compartida de DNS Client. La documentación oficial de despliegue describe
+además una opción de perfil aplicable a todo el sistema. No reutilizar el
+controlador oficial ni asumir que su licencia autoriza redistribuirlo.
+
+* https://nextdns.io/download/windows/stable
+* https://help.nextdns.io/t/83hsj8t/windows-client-mass-deployment-guide
+
 ## Límites que deben verificarse
 
 * Las reglas de perfil `@usuario` del CLI seleccionan el usuario activo de la
