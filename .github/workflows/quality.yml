@@ -7,6 +7,15 @@ permissions:
   contents: read
 
 jobs:
+  experimental-sessions:
+    name: Experimento de dos sesiones (sin cambios DNS)
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verificar sesiones interactivas
+        shell: pwsh
+        run: ./scripts/Test-TwoInteractiveSessions.ps1
   checks:
     runs-on: windows-latest
     timeout-minutes: 25
