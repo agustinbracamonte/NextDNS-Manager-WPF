@@ -7,6 +7,23 @@ permissions:
   contents: read
 
 jobs:
+  wfp-flow-identity:
+    name: Identidad de flujos DNS de prueba
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Compilar y ejecutar experimento en runner descartable
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe'
+          dotnet publish tests/WfpDnsFlowIdentityProbe/WfpDnsFlowIdentityProbe.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -o $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo compilar el experimento WFP.' }
+          ./scripts/Test-WfpDnsFlowIdentity.ps1 -ProbePath (Join-Path $output 'WfpDnsFlowIdentityProbe.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'Falló el experimento WFP.' }
   dns-shared-cache:
     name: Experimento de caché DNS entre cuentas
     runs-on: windows-2022

@@ -1,0 +1,39 @@
+name: Experimento WFP de identidad de flujo DNS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  wfp-dns-flow-identity:
+    name: Correlación 5156 con consultas de loopback
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Publicar probe autocontenido
+        shell: pwsh
+        run: |
+          $output = Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe'
+          dotnet publish tests/WfpDnsFlowIdentityProbe/WfpDnsFlowIdentityProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el probe de identidad WFP.' }
+      - name: Observar procesos de flujo con auditoría WFP temporal
+        shell: pwsh
+        run: |
+          ./scripts/Test-WfpDnsFlowIdentity.ps1 -ProbePath (Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe\WfpDnsFlowIdentityProbe.exe')
+          if ($LASTEXITCODE -ne 0) { throw 'El experimento WFP no pudo completar la captura y su limpieza.' }
+      - name: Limpiar binarios del probe
+        if: always()
+        shell: pwsh
+        run: |
+          $root = [IO.Path]::GetFullPath((Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe'))
+          $temp = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+          $prefix = $temp.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+          if ($root.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and (Test-Path -LiteralPath $root)) {
+            Remove-Item -LiteralPath $root -Recurse -Force
+          }

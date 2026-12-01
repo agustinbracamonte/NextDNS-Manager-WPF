@@ -1,0 +1,497 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string] $ProbePath
+)
+
+$ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$createdUsers = [System.Collections.Generic.List[string]]::new()
+$createdSids = [System.Collections.Generic.List[string]]::new()
+$credentials = @{}
+$queryProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$serverProcesses = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
+$workerRecords = [System.Collections.Generic.List[object]]::new()
+$cleanupErrors = [System.Collections.Generic.List[string]]::new()
+$tempRoot = $null
+$tempRootCreated = $false
+$runnerTempPrefix = $null
+$auditPolicyBefore = $null
+$auditPolicyCaptured = $false
+$auditPolicyChanged = $false
+$dnsSnapshotBefore = $null
+$dnsSnapshotCaptured = $false
+$failed = $false
+$probeResults = [System.Collections.Generic.List[string]]::new()
+
+$auditNative = @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+
+public static class NextDnsWfpAuditPolicy
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Information
+    {
+        public Guid AuditSubCategoryGuid;
+        public uint AuditingInformation;
+        public Guid AuditCategoryGuid;
+    }
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool AuditQuerySystemPolicy([In] Guid[] subCategoryGuids, uint policyCount, out IntPtr policy);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.U1)]
+    private static extern bool AuditSetSystemPolicy([In] Information[] policy, uint policyCount);
+
+    [DllImport("advapi32.dll")]
+    private static extern void AuditFree(IntPtr buffer);
+
+    public static Information Query(Guid subCategory)
+    {
+        IntPtr buffer = IntPtr.Zero;
+        if (!AuditQuerySystemPolicy(new[] { subCategory }, 1, out buffer))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "AuditQuerySystemPolicy failed.");
+        try { return Marshal.PtrToStructure<Information>(buffer); }
+        finally { AuditFree(buffer); }
+    }
+
+    public static void Set(Information policy)
+    {
+        if (!AuditSetSystemPolicy(new[] { policy }, 1))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "AuditSetSystemPolicy failed.");
+    }
+}
+'@
+Add-Type -TypeDefinition $auditNative -Language CSharp
+
+function Get-DnsAdapterSnapshot {
+    $state = @(
+        Get-DnsClientServerAddress -ErrorAction Stop |
+            Sort-Object InterfaceIndex, AddressFamily |
+            ForEach-Object {
+                [pscustomobject]@{
+                    InterfaceIndex = [int]$_.InterfaceIndex
+                    InterfaceAlias = [string]$_.InterfaceAlias
+                    AddressFamily = [string]$_.AddressFamily
+                    ServerAddresses = @($_.ServerAddresses | ForEach-Object { [string]$_ })
+                }
+            }
+    )
+    ConvertTo-Json -InputObject $state -Depth 5 -Compress
+}
+
+function New-TemporaryPassword {
+    $bytes = [byte[]]::new(32)
+    [Security.Cryptography.RandomNumberGenerator]::Fill($bytes)
+    try { return ('Aa9!' + [Convert]::ToBase64String($bytes)) }
+    finally { [Array]::Clear($bytes, 0, $bytes.Length) }
+}
+
+function ConvertTo-ProcessArgument {
+    param([Parameter(Mandatory = $true)][string] $Value)
+    '"' + $Value.Replace('"', '\"') + '"'
+}
+
+function Start-ProbeProcess {
+    param(
+        [Parameter(Mandatory = $true)][string] $FilePath,
+        [Parameter(Mandatory = $true)][string[]] $Arguments,
+        [PSCredential] $Credential
+    )
+    $options = @{
+        FilePath = $FilePath
+        ArgumentList = ($Arguments | ForEach-Object { ConvertTo-ProcessArgument ([string]$_) }) -join ' '
+        WindowStyle = 'Hidden'
+        PassThru = $true
+        ErrorAction = 'Stop'
+    }
+    if ($Credential) { $options.Credential = $Credential }
+    Start-Process @options
+}
+
+function Wait-ForMarker {
+    param(
+        [Parameter(Mandatory = $true)][string] $Path,
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process] $Process,
+        [int] $TimeoutSeconds = 30
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        if (Test-Path -LiteralPath $Path -PathType Leaf) { return [IO.File]::ReadAllText($Path) }
+        try {
+            $Process.Refresh()
+            if ($Process.HasExited) { throw 'A temporary probe exited before its ready marker.' }
+        }
+        catch { throw 'A temporary probe exited before its ready marker.' }
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'A temporary probe did not reach its ready marker in time.'
+}
+
+function Get-ProcessOwnerSid {
+    param([Parameter(Mandatory = $true)][int] $ProcessId)
+    $process = Get-CimInstance Win32_Process -Filter "ProcessId=$ProcessId" -ErrorAction Stop
+    if (-not $process) { throw 'A flow process ended before its token could be inspected.' }
+    $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid -ErrorAction Stop
+    if ($owner.ReturnValue -ne 0 -or [string]::IsNullOrWhiteSpace([string]$owner.Sid)) {
+        throw 'The token SID for a flow process could not be inspected.'
+    }
+    [string]$owner.Sid
+}
+
+function Get-EventDataMap {
+    param([Parameter(Mandatory = $true)][System.Diagnostics.Eventing.Reader.EventRecord] $Event)
+    $xml = [xml]$Event.ToXml()
+    $data = @{}
+    foreach ($item in $xml.Event.EventData.Data) { $data[[string]$item.Name] = [string]$item.'#text' }
+    return $data
+}
+
+function Test-EventProcessId {
+    param([string] $EventProcessId, [int] $ProcessId)
+    $value = ([string]$EventProcessId).Trim()
+    if ($value -match '^0[xX]([0-9a-fA-F]+)$') { return ([Convert]::ToInt32($Matches[1], 16) -eq $ProcessId) }
+    if ($value -eq [string]$ProcessId -or $value -ieq $ProcessId.ToString('x')) { return $true }
+    $parsed = 0
+    if ([int]::TryParse($value, [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$parsed) -and $parsed -eq $ProcessId) { return $true }
+    return $false
+}
+
+function Get-TargetFlowEvents {
+    param([object[]] $Events, [string] $Address, [int[]] $ServerProcessIds)
+    $matches = [System.Collections.Generic.List[object]]::new()
+    foreach ($event in $Events) {
+        $data = Get-EventDataMap -Event $event
+        if ($data['DestPort'] -ne '53' -or $data['DestAddress'] -ne $Address) { continue }
+        $isServer = $false
+        foreach ($serverPid in $ServerProcessIds) {
+            if (Test-EventProcessId -EventProcessId $data['ProcessID'] -ProcessId $serverPid) { $isServer = $true; break }
+        }
+        if (-not $isServer) {
+            $matches.Add([pscustomobject]@{ Event = $event; Data = $data })
+        }
+    }
+    @($matches)
+}
+
+try {
+    if ($env:GITHUB_ACTIONS -ne 'true' -or
+        $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
+        [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
+        throw 'This experiment runs only on a disposable GitHub-hosted Windows runner.'
+    }
+
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'The hosted runner must be an administrator to manage temporary accounts and audit policy.'
+    }
+
+    $runnerTempPath = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
+    $runnerTempPrefix = $runnerTempPath.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
+    $resolvedProbe = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $ProbePath -ErrorAction Stop).Path)
+    if (-not $resolvedProbe.StartsWith($runnerTempPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+        [IO.Path]::GetFileName($resolvedProbe) -ine 'WfpDnsFlowIdentityProbe.exe') {
+        throw 'The probe executable must be inside RUNNER_TEMP.'
+    }
+
+    $dnsSnapshotBefore = Get-DnsAdapterSnapshot
+    $dnsSnapshotCaptured = $true
+
+    $runId = [Guid]::NewGuid().ToString('N')
+    $tempRoot = [IO.Path]::GetFullPath((Join-Path $runnerTempPath "nextdns-wfp-flow-$runId"))
+    if (-not $tempRoot.StartsWith($runnerTempPrefix, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $tempRoot)) {
+        throw 'Could not reserve a private temporary directory.'
+    }
+    New-Item -ItemType Directory -Path $tempRoot -ErrorAction Stop | Out-Null
+    $tempRootCreated = $true
+
+    $localUsersGroup = Get-LocalGroup | Where-Object { $_.SID.Value -eq 'S-1-5-32-545' } | Select-Object -First 1
+    if (-not $localUsersGroup) { throw 'The standard local Users group was not found.' }
+    $suffix = $runId.Substring(0, 10)
+    $userNames = @("ndwfpa_$suffix", "ndwfpb_$suffix")
+    $labels = @('A', 'B')
+    $serverAddresses = @('127.0.0.2', '127.0.0.3')
+    $sentinelIndexes = @(0, 1)
+    $credentials = @{}
+
+    foreach ($index in 0..1) {
+        $passwordText = New-TemporaryPassword
+        $securePassword = ConvertTo-SecureString -String $passwordText -AsPlainText -Force
+        try {
+            $user = New-LocalUser -Name $userNames[$index] -Password $securePassword -AccountNeverExpires `
+                -PasswordNeverExpires -UserMayNotChangePassword -Description 'Ephemeral WFP flow identity probe'
+            $createdUsers.Add($userNames[$index])
+            $createdSids.Add($user.SID.Value)
+            $members = @(Get-LocalGroupMember -Group $localUsersGroup.Name -ErrorAction Stop)
+            if (@($members | Where-Object { $_.SID.Value -eq $user.SID.Value }).Count -eq 0) {
+                Add-LocalGroupMember -Group $localUsersGroup.Name -Member $userNames[$index] -ErrorAction Stop
+            }
+            $credentials[$labels[$index]] = [PSCredential]::new("$env:COMPUTERNAME\$($userNames[$index])", $securePassword)
+        }
+        finally {
+            $passwordText = $null
+            if (-not $credentials.ContainsKey($labels[$index])) { $securePassword.Dispose() }
+        }
+    }
+    if ($createdSids.Count -ne 2 -or $createdSids[0] -eq $createdSids[1] -or
+        $createdSids -contains 'S-1-5-18' -or $createdSids -contains 'S-1-5-20') {
+        throw 'The two temporary app-token SIDs were not distinct from each other and built-in service identities.'
+    }
+
+    $dnsClientService = Get-CimInstance Win32_Service -Filter "Name='Dnscache'" -ErrorAction Stop
+    if (-not $dnsClientService -or [int]$dnsClientService.ProcessId -le 0) {
+        throw 'The DNS Client service did not expose a live process for flow correlation.'
+    }
+    $dnsClientProcessId = [int]$dnsClientService.ProcessId
+    $dnsClientSid = Get-ProcessOwnerSid -ProcessId $dnsClientProcessId
+
+    $auditSubcategory = [Guid]'0CCE9226-69AE-11D9-BED3-505054503030'
+    $auditPolicyBefore = [NextDnsWfpAuditPolicy]::Query($auditSubcategory)
+    $auditPolicyCaptured = $true
+    $enabledAuditPolicy = $auditPolicyBefore
+    $enabledAuditPolicy.AuditingInformation = ($auditPolicyBefore.AuditingInformation -band 3) -bor 1
+    [NextDnsWfpAuditPolicy]::Set($enabledAuditPolicy)
+    $auditPolicyChanged = $true
+    $auditPolicyActual = [NextDnsWfpAuditPolicy]::Query($auditSubcategory)
+    if (($auditPolicyActual.AuditingInformation -band 1) -eq 0) {
+        throw 'WFP connection success auditing could not be enabled for this experiment.'
+    }
+
+    $serverInfo = @()
+    foreach ($index in 0..1) {
+        $label = $labels[$index]
+        $name = "wfp-$runId-$($label.ToLowerInvariant()).invalid"
+        $serverReady = Join-Path $tempRoot "server-$label.ready"
+        $serverStop = Join-Path $tempRoot "server-$label.stop"
+        $server = [pscustomobject]@{
+            Label = $label
+            Address = $serverAddresses[$index]
+            SentinelIndex = $sentinelIndexes[$index]
+            Name = $name
+            Ready = $serverReady
+            Stop = $serverStop
+        }
+        $serverInfo += $server
+        $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @('--server', $server.Address, [string]$server.SentinelIndex, $server.Name, $server.Ready, $server.Stop)
+        $serverProcesses.Add($process)
+    }
+    foreach ($server in $serverInfo) {
+        $null = Wait-ForMarker -Path $server.Ready -Process $serverProcesses[$server.Label -eq 'B' ? 1 : 0]
+    }
+    $serverProcessIds = @($serverProcesses | ForEach-Object { [int]$_.Id })
+
+    $captureStart = [DateTime]::UtcNow.AddSeconds(-1)
+    foreach ($index in 0..1) {
+        $label = $labels[$index]
+        $server = $serverInfo[$index]
+        foreach ($mode in @('--dns-api', '--direct-udp')) {
+            $ready = Join-Path $tempRoot "$($label.ToLowerInvariant())-$($mode.Substring(2)).ready"
+            $release = Join-Path $tempRoot "$($label.ToLowerInvariant())-$($mode.Substring(2)).release"
+            $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @($mode, $server.Address, $server.Name, [string]$server.SentinelIndex, $ready, $release) -Credential $credentials[$label]
+            $queryProcesses.Add($process)
+            $workerRecords.Add([pscustomobject]@{
+                Label = $label
+                Mode = $mode.Substring(2)
+                Address = $server.Address
+                ExpectedSid = $createdSids[$index]
+                Name = $server.Name
+                Ready = $ready
+                Release = $release
+                Process = $process
+                ProcessId = [int]$process.Id
+                OwnerSid = $null
+            })
+        }
+    }
+
+    foreach ($worker in $workerRecords) {
+        $marker = Wait-ForMarker -Path $worker.Ready -Process $worker.Process
+        $markerData = @{}
+        foreach ($line in ($marker -split "`r?`n")) {
+            if ($line -match '^([^=]+)=(.*)$') { $markerData[$Matches[1]] = $Matches[2] }
+        }
+        if (-not $markerData.ContainsKey('pid') -or [int]$markerData['pid'] -ne $worker.ProcessId -or
+            -not $markerData.ContainsKey('sid') -or $markerData['sid'] -ne $worker.ExpectedSid) {
+            throw 'A temporary DNS probe ran with an unexpected process or account identity.'
+        }
+        $worker.OwnerSid = Get-ProcessOwnerSid -ProcessId $worker.ProcessId
+        if ($worker.OwnerSid -ne $worker.ExpectedSid) { throw 'The probe process token SID did not match its temporary account.' }
+    }
+
+    Start-Sleep -Milliseconds 800
+    $eventXPath = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=5156 and TimeCreated[@SystemTime >= '$($captureStart.ToString('o'))']] and EventData[Data[@Name='DestPort']='53' and (Data[@Name='DestAddress']='127.0.0.2' or Data[@Name='DestAddress']='127.0.0.3')]]"
+    $auditEvents = @(Get-WinEvent -LogName Security -FilterXPath $eventXPath -ErrorAction SilentlyContinue)
+
+    foreach ($worker in $workerRecords) {
+        $targetEvents = @(Get-TargetFlowEvents -Events $auditEvents -Address $worker.Address -ServerProcessIds $serverProcessIds)
+        if ($worker.Mode -eq 'direct-udp') {
+            $controlEvents = @($targetEvents | Where-Object { Test-EventProcessId -EventProcessId $_.Data['ProcessID'] -ProcessId $worker.ProcessId })
+            if ($controlEvents.Count -eq 0) { throw 'The direct UDP control did not produce a matching WFP 5156 event.' }
+            foreach ($event in $controlEvents) {
+                $ownerSid = Get-ProcessOwnerSid -ProcessId $worker.ProcessId
+                if ($ownerSid -ne $worker.ExpectedSid) { throw 'The direct UDP WFP process identity did not match the control account.' }
+            }
+            $probeResults.Add("control=$($worker.Label) flow_process_sid=caller direct_pid_match=true")
+            continue
+        }
+
+        $directControlPids = @($workerRecords | Where-Object { $_.Label -eq $worker.Label -and $_.Mode -eq 'direct-udp' } | ForEach-Object { [int]$_.ProcessId })
+        $targetEvents = @($targetEvents | Where-Object {
+            $isDirectControl = $false
+            foreach ($controlPid in $directControlPids) {
+                if (Test-EventProcessId -EventProcessId $_.Data['ProcessID'] -ProcessId $controlPid) { $isDirectControl = $true; break }
+            }
+            -not $isDirectControl
+        })
+
+        if ($targetEvents.Count -eq 0) {
+            $probeResults.Add("dns_api=$($worker.Label) flow=not_observed")
+            $failed = $true
+            continue
+        }
+
+        $uniqueFlowIds = @($targetEvents | ForEach-Object { $_.Data['ProcessID'] } | Sort-Object -Unique)
+        foreach ($flowId in $uniqueFlowIds) {
+            $flowEvent = $targetEvents | Where-Object { $_.Data['ProcessID'] -eq $flowId } | Select-Object -First 1
+            $flowProcessId = 0
+            foreach ($candidate in @($worker.ProcessId, $dnsClientProcessId)) {
+                if (Test-EventProcessId -EventProcessId $flowId -ProcessId $candidate) { $flowProcessId = $candidate; break }
+            }
+            if ($flowProcessId -eq 0) {
+                $numericPid = 0
+                if ([int]::TryParse([string]$flowId, [ref]$numericPid)) { $flowProcessId = $numericPid }
+                elseif ([int]::TryParse(([string]$flowId).TrimStart('0','x','X'), [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$numericPid)) { $flowProcessId = $numericPid }
+            }
+            $flowSid = $null
+            try { $flowSid = Get-ProcessOwnerSid -ProcessId $flowProcessId } catch { }
+            $classification = if ($flowSid -eq $worker.ExpectedSid) { 'caller_sid' }
+                elseif ($flowProcessId -eq $dnsClientProcessId -or $flowSid -eq $dnsClientSid) { 'dns_client_service_sid' }
+                elseif ($flowSid) { 'other_process_sid' }
+                else { 'unavailable' }
+            $applicationName = [IO.Path]::GetFileName([string]$flowEvent.Data['Application'])
+            $probeResults.Add("dns_api=$($worker.Label) flow_sid=$classification flow_app=$applicationName")
+        }
+    }
+}
+catch {
+    $failed = $true
+    Write-Host 'FAIL: the WFP DNS flow experiment could not complete; raw identities were omitted.'
+}
+finally {
+    foreach ($worker in $workerRecords) {
+        try { Set-Content -LiteralPath $worker.Release -Value 'release' -Encoding Ascii -ErrorAction SilentlyContinue }
+        catch { }
+    }
+
+    foreach ($process in $queryProcesses) {
+        try {
+            $process.Refresh()
+            if (-not $process.HasExited) {
+                if (-not $process.WaitForExit(5000)) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        catch { $cleanupErrors.Add('A temporary query process could not be stopped.') }
+        try { $process.Dispose() } catch { }
+    }
+
+    if ($tempRootCreated) {
+        foreach ($server in @('A', 'B')) {
+            $marker = Join-Path $tempRoot "server-$server.stop"
+            try { Set-Content -LiteralPath $marker -Value 'stop' -Encoding Ascii -ErrorAction SilentlyContinue }
+            catch { }
+        }
+    }
+    foreach ($process in $serverProcesses) {
+        try {
+            $process.Refresh()
+            if (-not $process.HasExited) {
+                if (-not $process.WaitForExit(3000)) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        catch { $cleanupErrors.Add('A temporary loopback DNS server could not be stopped.') }
+        try { $process.Dispose() } catch { }
+    }
+
+    if ($auditPolicyCaptured) {
+        try {
+            [NextDnsWfpAuditPolicy]::Set($auditPolicyBefore)
+            $auditPolicyAfter = [NextDnsWfpAuditPolicy]::Query([Guid]'0CCE9226-69AE-11D9-BED3-505054503030')
+            if ($auditPolicyAfter.AuditingInformation -ne $auditPolicyBefore.AuditingInformation) {
+                throw 'The original WFP connection audit policy did not restore exactly.'
+            }
+            $auditPolicyChanged = $false
+        }
+        catch { $cleanupErrors.Add('The original WFP audit policy could not be restored exactly.') }
+    }
+
+    foreach ($credential in $credentials.Values) {
+        try { $credential.Password.Dispose() } catch { }
+    }
+    $credentials.Clear()
+
+    foreach ($sid in $createdSids) {
+        try {
+            $profile = Get-CimInstance Win32_UserProfile -Filter "SID='$sid'" -ErrorAction Stop
+            if ($profile -and $profile.Loaded) { throw 'A temporary account profile was still loaded after process cleanup.' }
+            if ($profile) { Remove-CimInstance -InputObject $profile -ErrorAction Stop }
+        }
+        catch { $cleanupErrors.Add('A temporary Windows profile could not be removed.') }
+    }
+    foreach ($userName in $createdUsers) {
+        try { Remove-LocalUser -Name $userName -ErrorAction Stop }
+        catch { $cleanupErrors.Add('A temporary local account could not be removed.') }
+    }
+
+    if ($dnsSnapshotCaptured) {
+        try {
+            $dnsSnapshotAfter = Get-DnsAdapterSnapshot
+            if ($dnsSnapshotAfter -cne $dnsSnapshotBefore) {
+                $failed = $true
+                Write-Host 'FAIL: adapter DNS server addresses changed during the experiment.'
+            }
+            else { Write-Host 'PASS: adapter DNS server addresses stayed unchanged.' }
+        }
+        catch {
+            $failed = $true
+            $cleanupErrors.Add('Adapter DNS settings could not be verified after the experiment.')
+        }
+    }
+
+    if ($tempRootCreated -and (Test-Path -LiteralPath $tempRoot)) {
+        try {
+            $resolvedTempRoot = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $tempRoot).Path)
+            if (-not $resolvedTempRoot.StartsWith($runnerTempPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'The temporary directory resolved outside RUNNER_TEMP.'
+            }
+            Remove-Item -LiteralPath $resolvedTempRoot -Recurse -Force -ErrorAction Stop
+        }
+        catch { $cleanupErrors.Add('The isolated temporary directory could not be removed.') }
+    }
+
+    $summary = @(
+        '## WFP DNS flow identity experiment'
+        ''
+        '- Uses two temporary accounts, two fake UDP DNS servers bound only to 127.0.0.2/127.0.0.3, and unique `.invalid` names.'
+        '- Compares a `DnsQueryEx` call with an explicit loopback server to a direct UDP control under each account.'
+        '- Reads WFP connection audit event 5156 (PID/application) and correlates a live process token SID; restores the prior audit subcategory policy.'
+        '- Does not change adapter DNS, NRPT, HOSTS, firewall rules, or the default resolver; checks adapter DNS addresses before and after.'
+        '- Event 5156 does not contain a local requester SID. A DNS API flow process token is an observation about that flow, not proof that WFP can identify the application that initiated a DNS Client request.'
+        '- Two process accounts are not two WTS sessions. The explicit DNS server does not test the default resolver or establish user isolation.'
+        ''
+        'Observed classifications:'
+        ($probeResults | ForEach-Object { "- $_" })
+    ) -join [Environment]::NewLine
+    if (-not [string]::IsNullOrWhiteSpace($env:GITHUB_STEP_SUMMARY)) {
+        try { Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value $summary -Encoding utf8 }
+        catch { $cleanupErrors.Add('The scope summary could not be written.') }
+    }
+}
+
+if ($cleanupErrors.Count -gt 0) { $failed = $true }
+if ($failed) { exit 1 }
+Write-Host 'PASS: WFP 5156 flow observations collected with direct UDP SID controls; no DNS adapter setting changed.'
+Write-Host 'LIMIT: this does not show that a WFP filter identifies the original DNS Client requester.'
