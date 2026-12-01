@@ -193,7 +193,172 @@ function Get-ActiveSessionsForUser([string] $userName) {
     })
 }
 
-function Wait-ForActiveSession([string] $userName, [int] $timeoutSeconds = 45) {
+function Get-RdpStateLabel([int] $state) {
+    switch ($state) {
+        0 { 'active' }
+        1 { 'connected' }
+        2 { 'connect_query' }
+        3 { 'shadow' }
+        4 { 'disconnected' }
+        5 { 'idle' }
+        6 { 'listen' }
+        7 { 'reset' }
+        8 { 'down' }
+        9 { 'init' }
+        default { 'unknown' }
+    }
+}
+
+function Test-LoopbackTcpPort([string] $address, [int] $port) {
+    $client = $null
+    try {
+        $parsedAddress = [Net.IPAddress]::Parse($address)
+        $client = [Net.Sockets.TcpClient]::new($parsedAddress.AddressFamily)
+        $connect = $client.ConnectAsync($parsedAddress, $port)
+        if (-not $connect.Wait(1500)) { return 'timeout' }
+        $connect.GetAwaiter().GetResult()
+        return 'connected'
+    }
+    catch [Net.Sockets.SocketException] {
+        switch ($_.Exception.SocketErrorCode) {
+            ([Net.Sockets.SocketError]::ConnectionRefused) { return 'refused' }
+            ([Net.Sockets.SocketError]::TimedOut) { return 'timeout' }
+            ([Net.Sockets.SocketError]::AccessDenied) { return 'denied' }
+            default { return 'socket_error' }
+        }
+    }
+    catch [AggregateException] {
+        $baseException = $_.Exception.GetBaseException()
+        if ($baseException -is [Net.Sockets.SocketException]) {
+            switch ($baseException.SocketErrorCode) {
+                ([Net.Sockets.SocketError]::ConnectionRefused) { return 'refused' }
+                ([Net.Sockets.SocketError]::TimedOut) { return 'timeout' }
+                ([Net.Sockets.SocketError]::AccessDenied) { return 'denied' }
+            }
+        }
+        return 'socket_error'
+    }
+    catch { return 'error' }
+    finally { if ($client) { $client.Dispose() } }
+}
+
+function Get-SafeEventIdSummary([string] $logName, [datetime] $startTime) {
+    try {
+        $channel = Get-WinEvent -ListLog $logName -ErrorAction Stop
+        if (-not $channel.IsEnabled) { return 'disabled' }
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = $logName; StartTime = $startTime } -MaxEvents 40 -ErrorAction SilentlyContinue)
+        if ($events.Count -eq 0) { return 'none' }
+        $counts = @($events | Group-Object Id | Sort-Object { [int]$_.Name } | ForEach-Object { '{0}x{1}' -f $_.Name, $_.Count })
+        return $counts -join ','
+    }
+    catch { return 'unavailable' }
+}
+
+function Get-SafeRdpLogonFailureSummary([string[]] $probeUserNames, [datetime] $startTime) {
+    try {
+        $events = @(Get-WinEvent -FilterHashtable @{ LogName = 'Security'; Id = 4625; StartTime = $startTime } -MaxEvents 100 -ErrorAction SilentlyContinue)
+    }
+    catch { return 'unavailable' }
+
+    $failures = @{}
+    foreach ($event in $events) {
+        try {
+            [xml]$xml = $event.ToXml()
+            $data = @{}
+            foreach ($item in @($xml.Event.EventData.Data)) {
+                $fieldName = [string]$item.GetAttribute('Name')
+                if ($fieldName) { $data[$fieldName] = [string]$item.InnerText }
+            }
+            if ($data['LogonType'] -ne '10' -or $probeUserNames -notcontains $data['TargetUserName']) { continue }
+
+            $status = [string]$data['Status']
+            $subStatus = [string]$data['SubStatus']
+            if ($status -notmatch '^0x[0-9a-fA-F]{8}$') { $status = 'unknown' }
+            if ($subStatus -notmatch '^0x[0-9a-fA-F]{8}$') { $subStatus = 'unknown' }
+            $key = '{0}/{1}' -f $status.ToLowerInvariant(), $subStatus.ToLowerInvariant()
+            if (-not $failures.ContainsKey($key)) { $failures[$key] = 0 }
+            $failures[$key]++
+        }
+        catch { }
+    }
+
+    if ($failures.Count -eq 0) { return 'none' }
+    return (@($failures.Keys | Sort-Object | ForEach-Object { '{0}x{1}' -f $_, $failures[$_] }) -join ',')
+}
+
+function Write-SafeRdpFailureDiagnostics(
+    [string[]] $probeUserNames,
+    [int] $runnerSessionId,
+    [int] $port,
+    [string[]] $loopbackAddresses,
+    [System.Diagnostics.Process[]] $clientProcesses,
+    [datetime] $probeStartedAt
+) {
+    try {
+        $sessions = @([NextDnsInteractiveSessionExperimentNative]::GetSessions())
+        $rows = foreach ($session in $sessions) {
+            $state = Get-RdpStateLabel ([int]$session.State)
+            if ($session.State -eq 6) { $role = 'listener' }
+            elseif ([string]$session.UserName -ieq $probeUserNames[0]) { $role = 'probe_a' }
+            elseif ([string]$session.UserName -ieq $probeUserNames[1]) { $role = 'probe_b' }
+            elseif ([int]$session.SessionId -eq $runnerSessionId) { $role = 'runner_process' }
+            else { $role = 'other' }
+            [pscustomobject]@{ Role = $role; State = $state }
+        }
+
+        $roleSummaries = foreach ($role in @('probe_a', 'probe_b', 'runner_process', 'other', 'listener')) {
+            $states = @($rows | Where-Object Role -eq $role | Group-Object State | Sort-Object Name | ForEach-Object {
+                if ($_.Count -gt 1) { '{0}x{1}' -f $_.Name, $_.Count } else { $_.Name }
+            })
+            '{0}={1}' -f $role, $(if ($states.Count -gt 0) { $states -join '+' } else { 'none' })
+        }
+        Write-Host ('DIAG wts {0}' -f ($roleSummaries -join ' '))
+    }
+    catch { Write-Host 'DIAG wts=unavailable' }
+
+    try {
+        $listeners = @(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue)
+        $listenerCounts = @{ wildcard = 0; loopback = 0; specific = 0 }
+        foreach ($listener in $listeners) {
+            try {
+                $address = [Net.IPAddress]::Parse([string]$listener.LocalAddress)
+                if ($address.Equals([Net.IPAddress]::Any) -or $address.Equals([Net.IPAddress]::IPv6Any)) { $listenerCounts.wildcard++ }
+                elseif ($address.IsLoopback) { $listenerCounts.loopback++ }
+                else { $listenerCounts.specific++ }
+            }
+            catch { $listenerCounts.specific++ }
+        }
+        Write-Host ('DIAG rdp_listener count={0} wildcard={1} loopback={2} specific={3}' -f $listeners.Count, $listenerCounts.wildcard, $listenerCounts.loopback, $listenerCounts.specific)
+    }
+    catch { Write-Host 'DIAG rdp_listener=unavailable' }
+
+    $loopbackResults = foreach ($address in $loopbackAddresses) {
+        $label = if ([string]$address -eq '127.0.0.1') { 'primary' } else { 'secondary' }
+        '{0}={1}' -f $label, (Test-LoopbackTcpPort -address $address -port $port)
+    }
+    Write-Host ('DIAG rdp_loopback_tcp {0}' -f ($loopbackResults -join ' '))
+
+    try {
+        $clientIds = @($clientProcesses | Where-Object {
+            try { $_.Refresh(); -not $_.HasExited } catch { $false }
+        } | ForEach-Object { [int]$_.Id })
+        $clientConnections = @(
+            Get-NetTCPConnection -RemotePort $port -ErrorAction SilentlyContinue | Where-Object {
+                $clientIds -contains [int]$_.OwningProcess -and $loopbackAddresses -contains [string]$_.RemoteAddress
+            }
+        )
+        $connectionStates = @($clientConnections | Group-Object State | Sort-Object Name | ForEach-Object { '{0}x{1}' -f $_.Name, $_.Count })
+        Write-Host ('DIAG rdp_client_tcp states={0}' -f $(if ($connectionStates.Count -gt 0) { $connectionStates -join ',' } else { 'none' }))
+    }
+    catch { Write-Host 'DIAG rdp_client_tcp=unavailable' }
+
+    $remoteEvents = Get-SafeEventIdSummary -logName 'Microsoft-Windows-TerminalServices-RemoteConnectionManager/Operational' -startTime $probeStartedAt
+    $sessionEvents = Get-SafeEventIdSummary -logName 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational' -startTime $probeStartedAt
+    $logonFailures = Get-SafeRdpLogonFailureSummary -probeUserNames $probeUserNames -startTime $probeStartedAt
+    Write-Host ("DIAG rdp_events remote_connection_manager={0} local_session_manager={1} probe_logon_failures={2}" -f $remoteEvents, $sessionEvents, $logonFailures)
+}
+
+function Wait-ForActiveSession([string] $userName, [int] $timeoutSeconds, [datetime] $probeStartedAt) {
     $deadline = [DateTime]::UtcNow.AddSeconds($timeoutSeconds)
     do {
         $sessions = Get-ActiveSessionsForUser $userName
@@ -201,15 +366,13 @@ function Wait-ForActiveSession([string] $userName, [int] $timeoutSeconds = 45) {
         if ($sessions.Count -gt 1) { throw 'Una cuenta temporal abrió más de una sesión RDP.' }
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
-    $observed = @([NextDnsInteractiveSessionExperimentNative]::GetSessions())
-    Write-Host ("Diagnóstico de laboratorio: sesiones enumeradas={0}; estados={1}." -f $observed.Count, (($observed | ForEach-Object { $_.State }) -join ','))
+    Write-SafeRdpFailureDiagnostics -probeUserNames $accountNames -runnerSessionId ([System.Diagnostics.Process]::GetCurrentProcess().SessionId) `
+        -port $rdpPort -loopbackAddresses $addresses -clientProcesses @($clientProcesses) -probeStartedAt $probeStartedAt
     foreach ($client in $clientProcesses) {
         $client.Refresh()
         if ($client.HasExited) { Write-Host ("Cliente RDP terminó; código={0}." -f $client.ExitCode) }
         else { Write-Host 'Cliente RDP sigue abierto sin sesión confirmada.' }
     }
-    Get-WinEvent -FilterHashtable @{ LogName='Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; StartTime=(Get-Date).AddMinutes(-3) } -MaxEvents 12 -ErrorAction SilentlyContinue |
-        ForEach-Object { Write-Host ("Evento de sesiones: ID={0}; nivel={1}." -f $_.Id, $_.Level) }
     throw 'No apareció una sesión RDP activa para una de las cuentas temporales.'
 }
 
@@ -306,6 +469,7 @@ try {
         New-ItemProperty -LiteralPath $rdpRegistry -Name fDenyTSConnections -PropertyType DWord -Value 0 | Out-Null
     }
 
+    $probeStartedAt = Get-Date
     foreach ($index in 0..1) {
         $userName = $accountNames[$index]
         $passwordText = New-TemporaryPassword
@@ -362,7 +526,7 @@ try {
         $client = Start-Process -FilePath (Join-Path $env:WINDIR 'System32\mstsc.exe') `
             -ArgumentList $rdpFile -WindowStyle Hidden -PassThru
         $clientProcesses.Add($client)
-        $session = Wait-ForActiveSession $accountNames[$index]
+        $session = Wait-ForActiveSession -userName $accountNames[$index] -timeoutSeconds 45 -probeStartedAt $probeStartedAt
         if ($session.SessionId -le 0) { throw 'RDP no creó una sesión interactiva separada.' }
     }
 
