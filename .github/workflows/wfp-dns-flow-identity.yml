@@ -22,7 +22,7 @@ jobs:
           $output = Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe'
           dotnet publish tests/WfpDnsFlowIdentityProbe/WfpDnsFlowIdentityProbe.csproj --configuration Release --runtime win-x64 --self-contained true -p:PublishSingleFile=true --output $output
           if ($LASTEXITCODE -ne 0) { throw 'No se pudo publicar el probe de identidad WFP.' }
-      - name: Observar procesos de flujo con auditoría WFP temporal
+      - name: Medir flujo DNS explícito y resolver predeterminado
         shell: pwsh
         run: |
           ./scripts/Test-WfpDnsFlowIdentity.ps1 -ProbePath (Join-Path $env:RUNNER_TEMP 'WfpDnsFlowIdentityProbe\WfpDnsFlowIdentityProbe.exe')

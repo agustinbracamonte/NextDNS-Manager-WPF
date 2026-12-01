@@ -1,11 +1,12 @@
 # Probe experimental de identidad de flujo WFP
 
-El workflow manual `wfp-dns-flow-identity.yml` publica este probe en un runner
+El workflow manual `wfp-dns-flow-identity.yml` ejecuta este probe en un runner
 Windows hospedado y desechable. Crea dos cuentas locales temporales, dos
 servidores DNS UDP falsos ligados únicamente a `127.0.0.2:53` y `127.0.0.3:53`,
 y nombres aleatorios bajo `.invalid`. Cada cuenta ejecuta una consulta con
-`DnsQueryEx` (servidor loopback explícito, caché y HOSTS omitidos) y un control
-UDP directo. Las respuestas son direcciones reservadas de documentación.
+`DnsQueryEx` (servidor loopback explícito, caché y HOSTS omitidos), un control
+UDP directo y una llamada `Dns.GetHostAddresses` para un nombre aleatorio
+distinto por medio del resolver predeterminado del runner.
 
 El script habilita temporalmente `SeSecurityPrivilege` solo en el token del
 proceso del runner, activa el éxito de la subcategoría de auditoría WFP
@@ -13,38 +14,49 @@ Filtering Platform Connection, lee eventos 5156 durante una ventana breve y
 restaura el comportamiento previo de auditoría y el estado del privilegio. Si
 la consulta devuelve cero, la escritura usa `POLICY_AUDIT_EVENT_NONE` porque
 cero significa “no cambiar” al escribir; la lectura posterior se compara con
-el cero original. El evento se correlaciona por PID y
-aplicación con el SID del token vivo del proceso observado. Los controles UDP
-directos deben corresponder al PID y SID de su cuenta de prueba; las consultas
-por la API DNS solo informan qué PID/token apareció para ese flujo.
+el cero original. Los controles UDP directos deben corresponder al PID conocido
+del proceso y al SID de su cuenta de prueba. En los otros eventos solo se
+compara el PID contra los dos procesos conocidos (caller y host de `Dnscache`);
+un PID ajeno se etiqueta sin consultar su SID ni su imagen.
 
 Es una medición de auditoría: no instala filtros, proveedores ni callouts WFP.
 
-El experimento no escribe DNS en adaptadores, NRPT, HOSTS, firewall ni el
-resolver predeterminado. Compara las direcciones DNS de adaptadores antes y
-después. Solo debe ejecutarse en el runner hospedado; rechaza ejecuciones
-locales. Los detalles de eventos y SID se mantienen en el runner y no se
+El experimento no cambia DNS de adaptadores, NRPT, HOSTS, firewall ni servicios.
+Compara las direcciones DNS de adaptadores antes y después. Las llamadas al
+resolver predeterminado **sí envían los nombres aleatorios `.invalid` al DNS que
+ya tenga configurado el runner**; no cambian ese destino. Solo debe ejecutarse
+en el runner hospedado; rechaza ejecuciones locales. Los SID, nombres de
+consulta, direcciones DNS, PID ajenos e imágenes de proceso no se imprimen ni se
 suben como artefactos.
 
 ## Alcance y límites
 
-El evento 5156 registra campos como PID y aplicación, pero no incluye el SID
-local del solicitante. El SID que el probe obtiene corresponde al token del
-proceso asociado al PID de flujo. Si la consulta DNS se reenvía por un servicio
-compartido, el PID/token del flujo puede pertenecer a `Dnscache`; esa observación
-no revela qué aplicación inició la consulta. Tampoco prueba que un filtro WFP
-pueda identificar al solicitante original.
+El evento 5156 registra PID y aplicación, pero no incluye el SID local del
+solicitante ni el nombre consultado. La llamada al resolver predeterminado se
+verifica en el proceso temporal mediante su propio PID, SID y el resultado
+sanitizado de la llamada. Los eventos 5156 de puerto 53 que caen dentro de esa
+ventana se clasifican como `caller_process`, `dns_client_host_process`,
+`other_process` o `pid_unavailable`; si no hubo evento se informa
+`not_observed` y el resultado queda inconcluso para esa ventana. Un PID ajeno se
+etiqueta `other_process` sin consultar su SID ni su imagen; la coincidencia es
+temporal y no prueba que ese evento corresponda causalmente al nombre de prueba.
+Un PID del proceso que aloja `Dnscache` tampoco revela la identidad del
+solicitante original. DNS sobre HTTPS o un flujo UDP compartido pueden dejar la
+ventana sin evento 5156. La prueba no afirma que un filtro WFP pueda recuperar
+la identidad original.
 
-`DnsQueryEx` se dirige a un servidor explícito de loopback para que la prueba
-no dependa de la configuración DNS del runner ni envíe nombres a una red real.
-Por eso no prueba el resolver predeterminado, DNS de sesiones WTS simultáneas,
-aislamiento de NextDNS Manager, caché compartida, TCP, IPv6 ni DoH propio de
-aplicaciones. Dos procesos con SID distintos no equivalen a dos sesiones
-interactivas.
+Las consultas explícitas y el control UDP usan servidores de loopback y no
+dependen de la configuración DNS del runner. Las llamadas al resolver
+predeterminado son una medición separada: pueden salir por el DNS existente del
+runner, y se usan nombres aleatorios `.invalid` para no consultar nombres de
+usuario. Esto no prueba DNS de sesiones WTS simultáneas, aislamiento de
+NextDNS Manager, caché compartida, DNS TCP, IPv6 ni DoH propio de aplicaciones.
+Las dos cuentas temporales son procesos distintos en la sesión interactiva del
+runner, no dos sesiones WTS.
 
-El SID del proceso de consulta se compara con el SID de su cuenta efímera y el
-SID del proceso del servicio DNS Client. No se crea ni se prueba una identidad
-AppContainer/package SID.
+El PID y el SID del proceso de consulta se comparan con los de su cuenta
+efímera; para el host de `Dnscache` se usa solo el PID del servicio. No se crea
+ni se prueba una identidad AppContainer/package SID.
 
 La auditoría de conexiones WFP puede generar muchos eventos. Se habilita solo
 durante este experimento en un runner efímero, limitado a unos segundos, y se

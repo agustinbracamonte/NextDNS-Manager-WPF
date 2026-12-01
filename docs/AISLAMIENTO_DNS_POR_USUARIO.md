@@ -127,6 +127,27 @@ ruta de aplicación ni nombre DNS. Si no aparecen eventos, el resultado es
 inconcluso: no prueba que no hubiera consultas o que una identidad no se haya
 propagado a través de DNS Client. Tampoco es evidencia de aislamiento por sesión.
 
+## Medición del resolver predeterminado en CI
+
+El workflow manual `.github/workflows/wfp-dns-flow-identity.yml` también ejecuta
+`Dns.GetHostAddresses` bajo dos cuentas temporales, cada una con un nombre
+aleatorio `.invalid`. Verifica el PID y SID del proceso que hizo la llamada y
+clasifica eventos WFP 5156 de puerto 53 que aparezcan durante esa ventana por
+PID: proceso de consulta, proceso que aloja `Dnscache`, otro proceso o sin
+evento. Un PID ajeno se etiqueta `other_process` sin consultar su SID ni su
+imagen; el SID del solicitante no se deduce del PID del proceso que aloja
+`Dnscache`.
+
+Esta parte usa el DNS ya configurado en el runner hospedado: puede enviar los
+nombres `.invalid` a ese resolver, pero no cambia DNS de adaptadores ni
+servicios. La coincidencia de tiempo no acredita causalidad porque el evento
+5156 no contiene el nombre consultado. Si el runner usa DNS sobre HTTPS o no se
+observa un evento del puerto 53 en la ventana, el resultado es inconcluso. Las
+dos cuentas son procesos de una sola sesión WTS; la medición no prueba
+aislamiento entre sesiones, caché ni perfiles de NextDNS Manager. El resultado
+informa sobre el PID propietario observado en un runner efímero, no sobre la
+identidad del solicitante ni el aislamiento en producción.
+
 Referencias oficiales:
 
 * https://learn.microsoft.com/en-us/windows/win32/fwp/logging

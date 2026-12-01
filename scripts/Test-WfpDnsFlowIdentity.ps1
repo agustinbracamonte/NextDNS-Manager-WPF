@@ -313,6 +313,19 @@ function Get-TargetFlowEvents {
     @($matches)
 }
 
+function Get-FlowOwnerClassification {
+    param(
+        [Parameter(Mandatory = $true)][AllowNull()][string] $EventProcessId,
+        [Parameter(Mandatory = $true)][int] $CallerProcessId,
+        [Parameter(Mandatory = $true)][int] $DnsClientProcessId
+    )
+    if (Test-EventProcessId -EventProcessId $EventProcessId -ProcessId $CallerProcessId) { return 'caller_process' }
+    if (Test-EventProcessId -EventProcessId $EventProcessId -ProcessId $DnsClientProcessId) { return 'dns_client_host_process' }
+    if ([string]::IsNullOrWhiteSpace($EventProcessId) -or $EventProcessId -match '^(0[xX])?0+$' -or
+        $EventProcessId -notmatch '^(0[xX])?[0-9a-fA-F]+$') { return 'pid_unavailable' }
+    return 'other_process'
+}
+
 function Get-SafeFailureCategory {
     param([Parameter(Mandatory = $true)][Exception] $Exception)
     $inner = $Exception
@@ -413,7 +426,6 @@ try {
         throw 'The DNS Client service did not expose a live process for flow correlation.'
     }
     $dnsClientProcessId = [int]$dnsClientService.ProcessId
-    $dnsClientSid = Get-ProcessOwnerSid -ProcessId $dnsClientProcessId
 
     $phase = 'enable_process_privilege'
     $auditPrivilegeLease = [NextDnsWfpPrivilegeScope]::EnableSeSecurity()
@@ -504,6 +516,7 @@ try {
 
     $phase = 'correlate_flow_processes'
     foreach ($worker in $workerRecords) {
+        if ($worker.Mode -eq 'default-resolver') { continue }
         $targetEvents = @(Get-TargetFlowEvents -Events $auditEvents -Address $worker.Address -ServerProcessIds $serverProcessIds)
         if ($worker.Mode -eq 'direct-udp') {
             $controlEvents = @($targetEvents | Where-Object { Test-EventProcessId -EventProcessId $_.Data['ProcessID'] -ProcessId $worker.ProcessId })
@@ -540,25 +553,73 @@ try {
 
         $uniqueFlowIds = @($targetEvents | ForEach-Object { $_.Data['ProcessID'] } | Sort-Object -Unique)
         foreach ($flowId in $uniqueFlowIds) {
-            $flowEvent = $targetEvents | Where-Object { $_.Data['ProcessID'] -eq $flowId } | Select-Object -First 1
-            $flowProcessId = 0
-            foreach ($candidate in @($worker.ProcessId, $dnsClientProcessId)) {
-                if (Test-EventProcessId -EventProcessId $flowId -ProcessId $candidate) { $flowProcessId = $candidate; break }
-            }
-            if ($flowProcessId -eq 0) {
-                $numericPid = 0
-                if ([int]::TryParse([string]$flowId, [ref]$numericPid)) { $flowProcessId = $numericPid }
-                elseif ([int]::TryParse(([string]$flowId).TrimStart('0','x','X'), [Globalization.NumberStyles]::HexNumber, [Globalization.CultureInfo]::InvariantCulture, [ref]$numericPid)) { $flowProcessId = $numericPid }
-            }
-            $flowSid = $null
-            try { $flowSid = Get-ProcessOwnerSid -ProcessId $flowProcessId } catch { }
-            $classification = if ($flowSid -eq $worker.ExpectedSid) { 'caller_sid' }
-                elseif ($flowProcessId -eq $dnsClientProcessId -or $flowSid -eq $dnsClientSid) { 'dns_client_service_sid' }
-                elseif ($flowSid) { 'other_process_sid' }
-                else { 'unavailable' }
-            $applicationName = [IO.Path]::GetFileName([string]$flowEvent.Data['Application'])
-            $probeResults.Add("dns_api=$($worker.Label) flow_sid=$classification flow_app=$applicationName")
+            $classification = Get-FlowOwnerClassification -EventProcessId $flowId -CallerProcessId $worker.ProcessId -DnsClientProcessId $dnsClientProcessId
+            $probeResults.Add("dns_api=$($worker.Label) flow_owner=$classification")
         }
+    }
+
+    $phase = 'default_resolver_queries'
+    $defaultResolverCaptureStart = [DateTime]::UtcNow.AddSeconds(-1)
+    foreach ($index in 0..1) {
+        $label = $labels[$index]
+        $name = "wfp-default-$runId-$($label.ToLowerInvariant()).invalid"
+        $ready = Join-Path $tempRoot "$($label.ToLowerInvariant())-default-resolver.ready"
+        $release = Join-Path $tempRoot "$($label.ToLowerInvariant())-default-resolver.release"
+        $windowStart = [DateTime]::UtcNow
+        $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @('--default-resolver', $name, $ready, $release) -Credential $credentials[$label]
+        $queryProcesses.Add($process)
+        $marker = Wait-ForMarker -Path $ready -Process $process
+        $markerData = @{}
+        foreach ($line in ($marker -split "`r?`n")) {
+            if ($line -match '^([^=]+)=(.*)$') { $markerData[$Matches[1]] = $Matches[2] }
+        }
+        if (-not $markerData.ContainsKey('pid') -or [int]$markerData['pid'] -ne $process.Id -or
+            -not $markerData.ContainsKey('sid') -or $markerData['sid'] -ne $createdSids[$index] -or
+            -not $markerData.ContainsKey('session_id') -or
+            -not $markerData.ContainsKey('resolver_result') -or
+            $markerData['resolver_result'] -notin @('empty', 'resolved', 'resolver_error')) {
+            throw 'A default-resolver call did not complete under its expected temporary account.'
+        }
+        $ownerSid = Get-ProcessOwnerSid -ProcessId ([int]$process.Id)
+        if ($ownerSid -ne $createdSids[$index]) { throw 'The default-resolver process token did not match its temporary account.' }
+
+        $workerRecords.Add([pscustomobject]@{
+            Label = $label
+            Mode = 'default-resolver'
+            ExpectedSid = $createdSids[$index]
+            Ready = $ready
+            Release = $release
+            Process = $process
+            ProcessId = [int]$process.Id
+            SessionId = [int]$markerData['session_id']
+            ResolverResult = [string]$markerData['resolver_result']
+            WindowStartUtc = $windowStart
+            WindowEndUtc = [DateTime]::UtcNow
+        })
+        Start-Sleep -Milliseconds 1200
+    }
+
+    $phase = 'read_default_resolver_5156_events'
+    $defaultEventXPath = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=5156 and TimeCreated[@SystemTime >= '$($defaultResolverCaptureStart.ToString('o'))']] and EventData[Data[@Name='DestPort']='53']]"
+    $defaultAuditEvents = @(Get-WinEvent -LogName Security -FilterXPath $defaultEventXPath -ErrorAction SilentlyContinue)
+    foreach ($worker in @($workerRecords | Where-Object Mode -eq 'default-resolver')) {
+        $windowStart = $worker.WindowStartUtc.AddMilliseconds(-250)
+        $windowEnd = $worker.WindowEndUtc.AddMilliseconds(500)
+        $matchingEvents = [System.Collections.Generic.List[object]]::new()
+        foreach ($event in $defaultAuditEvents) {
+            $eventTime = $event.TimeCreated.ToUniversalTime()
+            if ($eventTime -lt $windowStart -or $eventTime -gt $windowEnd) { continue }
+            $data = Get-EventDataMap -Event $event
+            if ($data['DestPort'] -eq '53') { $matchingEvents.Add($data) }
+        }
+        if ($matchingEvents.Count -eq 0) {
+            $probeResults.Add("default_resolver=$($worker.Label) session_id=$($worker.SessionId) call=completed result=$($worker.ResolverResult) window_event_owner=not_observed correlation=temporal_only")
+            continue
+        }
+        $owners = @($matchingEvents | ForEach-Object {
+            Get-FlowOwnerClassification -EventProcessId $_['ProcessID'] -CallerProcessId $worker.ProcessId -DnsClientProcessId $dnsClientProcessId
+        } | Sort-Object -Unique)
+        $probeResults.Add("default_resolver=$($worker.Label) session_id=$($worker.SessionId) call=completed result=$($worker.ResolverResult) window_event_owner=$($owners -join ',') correlation=temporal_only requester_identity=not_inferred")
     }
 }
 catch {
@@ -698,8 +759,10 @@ finally {
         '- Compares a `DnsQueryEx` call with an explicit loopback server to a direct UDP control under each account.'
         '- Temporarily enables SeSecurityPrivilege on the runner process token, reads WFP event 5156 (PID/application), then restores the prior token and audit behavior.'
         '- Does not change adapter DNS, NRPT, HOSTS, firewall rules, or the default resolver; checks adapter DNS addresses before and after.'
-        '- Event 5156 does not contain a local requester SID. A DNS API flow process token is an observation about that flow, not proof that WFP can identify the application that initiated a DNS Client request.'
-        '- Two process accounts are not two WTS sessions. The explicit DNS server does not test the default resolver or establish user isolation.'
+        '- Also makes one `Dns.GetHostAddresses` call per temporary account for a unique random `.invalid` name through the runner-configured default resolver; this can send those test names to the runner DNS endpoint.'
+        '- The default-resolver query does not change adapter DNS, NRPT, HOSTS, firewall rules, or services. It checks the adapter DNS address snapshot before and after.'
+        '- Event 5156 identifies a flow process PID, not the original DNS requester. Unknown PIDs are labeled `other_process`; their SID and image are not queried, and the requester identity is never inferred from a Dnscache-host process.'
+        '- Two process accounts are not two WTS sessions. This experiment measures default-resolver flow ownership; it does not establish user or session isolation.'
         ''
         'Observed classifications:'
         ($probeResults | ForEach-Object { "- $_" })
@@ -717,9 +780,15 @@ foreach ($result in $probeResults) {
     if ($result -match '^control=([AB]) flow_process_sid=caller direct_pid_match=true$') {
         Write-Host "RESULT control=$($Matches[1]) flow_process_sid=caller direct_pid_match=true"
     }
-    elseif ($result -match '^dns_api=([AB]) flow_sid=(caller_sid|dns_client_service_sid|other_process_sid|unavailable) ') {
-        Write-Host "RESULT dns_api=$($Matches[1]) flow_sid=$($Matches[2])"
+    elseif ($result -match '^dns_api=([AB]) flow_owner=(caller_process|dns_client_host_process|other_process|pid_unavailable)$') {
+        Write-Host "RESULT dns_api=$($Matches[1]) flow_owner=$($Matches[2]) requester_identity=not_inferred"
+    }
+    elseif ($result -match '^default_resolver=([AB]) session_id=(\d+) call=completed result=(empty|resolved|resolver_error) window_event_owner=([a-z_,]+) correlation=temporal_only( requester_identity=not_inferred)?$') {
+        Write-Host "RESULT default_resolver=$($Matches[1]) session_id=$($Matches[2]) call=completed result=$($Matches[3]) window_event_owner=$($Matches[4]) correlation=temporal_only requester_identity=not_inferred"
     }
 }
-Write-Host 'PASS: WFP 5156 flow observations collected with direct UDP SID controls; no DNS adapter setting changed.'
-Write-Host 'LIMIT: this does not show that a WFP filter identifies the original DNS Client requester.'
+Write-Host 'PASS: WFP 5156 flow observations and default-resolver calls completed; no DNS adapter setting changed.'
+Write-Host 'LIMIT: 5156 flow ownership does not identify the original requester; two process accounts are not two WTS sessions.'
+if (@($probeResults | Where-Object { $_ -match '^default_resolver=.*window_event_owner=not_observed' }).Count -gt 0) {
+    Write-Warning 'WFP-DEFAULT-RESOLVER-INCONCLUSIVE: no matching port-53 event was visible in at least one query window; the API call did complete.'
+}

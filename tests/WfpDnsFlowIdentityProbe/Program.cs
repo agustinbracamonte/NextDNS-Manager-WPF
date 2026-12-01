@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -35,7 +36,10 @@ internal static class Program
             if (args.Length == 6 && args[0] is "--dns-api" or "--direct-udp")
                 return RunClient(args[0], args[1], args[2], args[3], args[4], args[5]);
 
-            Console.Error.WriteLine("Usage: --server <loopback-ip> <sentinel-index> <name.invalid> <ready-file> <stop-file> | --dns-api|--direct-udp <loopback-ip> <name.invalid> <sentinel-index> <ready-file> <release-file>");
+            if (args.Length == 4 && args[0] == "--default-resolver")
+                return RunDefaultResolver(args[1], args[2], args[3]);
+
+            Console.Error.WriteLine("Usage: --server <loopback-ip> <sentinel-index> <name.invalid> <ready-file> <stop-file> | --dns-api|--direct-udp <loopback-ip> <name.invalid> <sentinel-index> <ready-file> <release-file> | --default-resolver <random-name.invalid> <ready-file> <release-file>");
             return 2;
         }
         catch (Exception exception)
@@ -111,7 +115,8 @@ internal static class Program
         }
 
         string sid = WindowsIdentity.GetCurrent().User?.Value ?? throw new InvalidOperationException("The probe process has no user SID.");
-        string marker = $"pid={Environment.ProcessId}{Environment.NewLine}sid={sid}{Environment.NewLine}mode={mode[2..]}";
+        string sessionId = Process.GetCurrentProcess().SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string marker = $"pid={Environment.ProcessId}{Environment.NewLine}sid={sid}{Environment.NewLine}session_id={sessionId}{Environment.NewLine}mode={mode[2..]}";
         Directory.CreateDirectory(Path.GetDirectoryName(readyFile)!);
         File.WriteAllText(readyFile, marker, Encoding.ASCII);
         Console.WriteLine($"NDM_WFP_PROBE_READY mode={mode[2..]} pid={Environment.ProcessId}");
@@ -121,6 +126,41 @@ internal static class Program
             Thread.Sleep(100);
         if (!File.Exists(releaseFile))
             throw new TimeoutException("The identity probe was not released by the runner script.");
+
+        return 0;
+    }
+
+    private static int RunDefaultResolver(string queryName, string readyFile, string releaseFile)
+    {
+        string normalizedName = NormalizeName(queryName);
+        if (!IsReservedTestName(normalizedName))
+            throw new ArgumentException("The default-resolver probe accepts only a random .invalid name.");
+
+        // A per-run unique name avoids relying on a prior positive or negative cache entry.
+        // This intentionally uses the runner's configured resolver without changing it.
+        string resolverResult;
+        try
+        {
+            IPAddress[] answers = Dns.GetHostAddresses(normalizedName + ".");
+            resolverResult = answers.Length == 0 ? "empty" : "resolved";
+        }
+        catch (SocketException)
+        {
+            resolverResult = "resolver_error";
+        }
+
+        string sid = WindowsIdentity.GetCurrent().User?.Value ?? throw new InvalidOperationException("The probe process has no user SID.");
+        string sessionId = Process.GetCurrentProcess().SessionId.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        string marker = $"pid={Environment.ProcessId}{Environment.NewLine}sid={sid}{Environment.NewLine}session_id={sessionId}{Environment.NewLine}mode=default-resolver{Environment.NewLine}resolver_result={resolverResult}";
+        Directory.CreateDirectory(Path.GetDirectoryName(readyFile)!);
+        File.WriteAllText(readyFile, marker, Encoding.ASCII);
+        Console.WriteLine($"NDM_WFP_DEFAULT_RESOLVER_READY pid={Environment.ProcessId} result={resolverResult}");
+
+        DateTime deadline = DateTime.UtcNow.AddSeconds(90);
+        while (!File.Exists(releaseFile) && DateTime.UtcNow < deadline)
+            Thread.Sleep(100);
+        if (!File.Exists(releaseFile))
+            throw new TimeoutException("The default-resolver probe was not released by the runner script.");
 
         return 0;
     }
