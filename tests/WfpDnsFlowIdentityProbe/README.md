@@ -7,9 +7,10 @@ y nombres aleatorios bajo `.invalid`. Cada cuenta ejecuta una consulta con
 `DnsQueryEx` (servidor loopback explícito, caché y HOSTS omitidos) y un control
 UDP directo. Las respuestas son direcciones reservadas de documentación.
 
-El script activa temporalmente el éxito de la subcategoría de auditoría WFP
+El script habilita temporalmente `SeSecurityPrivilege` solo en el token del
+proceso del runner, activa el éxito de la subcategoría de auditoría WFP
 Filtering Platform Connection, lee eventos 5156 durante una ventana breve y
-restaura la política exacta que encontró. El evento se correlaciona por PID y
+restaura la política exacta y el estado previo del privilegio. El evento se correlaciona por PID y
 aplicación con el SID del token vivo del proceso observado. Los controles UDP
 directos deben corresponder al PID y SID de su cuenta de prueba; las consultas
 por la API DNS solo informan qué PID/token apareció para ese flujo.

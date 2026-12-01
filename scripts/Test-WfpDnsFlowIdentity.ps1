@@ -18,6 +18,7 @@ $runnerTempPrefix = $null
 $auditPolicyBefore = $null
 $auditPolicyCaptured = $false
 $auditPolicyChanged = $false
+$auditPrivilegeLease = $null
 $dnsSnapshotBefore = $null
 $dnsSnapshotCaptured = $false
 $failed = $false
@@ -65,6 +66,138 @@ public static class NextDnsWfpAuditPolicy
     {
         if (!AuditSetSystemPolicy(new[] { policy }, 1))
             throw new Win32Exception(Marshal.GetLastWin32Error(), "AuditSetSystemPolicy failed.");
+    }
+}
+
+public static class NextDnsWfpPrivilegeScope
+{
+    private const uint TokenAdjustPrivileges = 0x0020;
+    private const uint TokenQuery = 0x0008;
+    private const uint SePrivilegeEnabled = 0x00000002;
+    private const int ErrorNotAllAssigned = 1300;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Luid
+    {
+        public uint LowPart;
+        public int HighPart;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct LuidAndAttributes
+    {
+        public Luid Luid;
+        public uint Attributes;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct TokenPrivileges
+    {
+        public uint PrivilegeCount;
+        public LuidAndAttributes Privilege;
+    }
+
+    public sealed class Lease : IDisposable
+    {
+        private IntPtr _token;
+        private TokenPrivileges _previous;
+
+        internal Lease(IntPtr token, TokenPrivileges previous)
+        {
+            _token = token;
+            _previous = previous;
+        }
+
+        public void Dispose()
+        {
+            if (_token == IntPtr.Zero) return;
+            try
+            {
+                if (_previous.PrivilegeCount > 0)
+                {
+                    RestorePreviousState(_token, ref _previous);
+                }
+            }
+            finally
+            {
+                CloseHandle(_token);
+                _token = IntPtr.Zero;
+            }
+        }
+    }
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool OpenProcessToken(IntPtr processHandle, uint desiredAccess, out IntPtr tokenHandle);
+
+    [DllImport("advapi32.dll", EntryPoint = "LookupPrivilegeValueW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool LookupPrivilegeValue(string systemName, string name, out Luid luid);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool AdjustTokenPrivileges(IntPtr tokenHandle, bool disableAllPrivileges, ref TokenPrivileges newState, uint bufferLength, IntPtr previousState, out uint returnLength);
+
+    private static void RestorePreviousState(IntPtr token, ref TokenPrivileges previous)
+    {
+        if (previous.PrivilegeCount == 0) return;
+        Marshal.SetLastPInvokeError(0);
+        if (!AdjustTokenPrivileges(token, false, ref previous, 0, IntPtr.Zero, out _))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not restore the process privilege state.");
+        int error = Marshal.GetLastWin32Error();
+        if (error != 0)
+            throw new Win32Exception(error, "Could not restore the process privilege state.");
+    }
+
+    public static Lease EnableSeSecurity()
+    {
+        if (!LookupPrivilegeValue(null, "SeSecurityPrivilege", out Luid luid))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not resolve SeSecurityPrivilege.");
+
+        if (!OpenProcessToken(GetCurrentProcess(), TokenAdjustPrivileges | TokenQuery, out IntPtr token))
+            throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not open the runner process token.");
+
+        var requested = new TokenPrivileges
+        {
+            PrivilegeCount = 1,
+            Privilege = new LuidAndAttributes { Luid = luid, Attributes = SePrivilegeEnabled }
+        };
+        IntPtr previousBuffer = Marshal.AllocHGlobal(Marshal.SizeOf<TokenPrivileges>());
+        try
+        {
+            Marshal.StructureToPtr(default(TokenPrivileges), previousBuffer, false);
+            Marshal.SetLastPInvokeError(0);
+            if (!AdjustTokenPrivileges(token, false, ref requested, (uint)Marshal.SizeOf<TokenPrivileges>(), previousBuffer, out _))
+                throw new Win32Exception(Marshal.GetLastWin32Error(), "Could not enable SeSecurityPrivilege for this runner process.");
+
+            int error = Marshal.GetLastWin32Error();
+            TokenPrivileges previous = Marshal.PtrToStructure<TokenPrivileges>(previousBuffer);
+            if (error != 0)
+            {
+                RestorePreviousState(token, ref previous);
+                if (error == ErrorNotAllAssigned)
+                    throw new Win32Exception(error, "The runner token does not contain SeSecurityPrivilege.");
+                throw new Win32Exception(error, "Could not enable SeSecurityPrivilege for this runner process.");
+            }
+
+            return new Lease(token, previous);
+        }
+        catch
+        {
+            CloseHandle(token);
+            throw;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(previousBuffer);
+        }
     }
 }
 '@
@@ -282,6 +415,8 @@ try {
     $dnsClientProcessId = [int]$dnsClientService.ProcessId
     $dnsClientSid = Get-ProcessOwnerSid -ProcessId $dnsClientProcessId
 
+    $phase = 'enable_process_privilege'
+    $auditPrivilegeLease = [NextDnsWfpPrivilegeScope]::EnableSeSecurity()
     $phase = 'audit_policy_read'
     $auditSubcategory = [Guid]'0CCE9226-69AE-11D9-BED3-505054503030'
     $auditPolicyBefore = [NextDnsWfpAuditPolicy]::Query($auditSubcategory)
@@ -469,7 +604,7 @@ finally {
         try { $process.Dispose() } catch { }
     }
 
-    if ($auditPolicyCaptured) {
+    if ($auditPolicyCaptured -and $auditPolicyChanged) {
         $phase = 'restore_audit_policy'
         try {
             [NextDnsWfpAuditPolicy]::Set($auditPolicyBefore)
@@ -479,7 +614,24 @@ finally {
             }
             $auditPolicyChanged = $false
         }
-        catch { $cleanupErrors.Add('The original WFP audit policy could not be restored exactly.') }
+        catch {
+            $category = Get-SafeFailureCategory -Exception $_.Exception
+            Write-Host "DIAG stage=restore_audit_policy category=$category"
+            $cleanupErrors.Add('The original WFP audit policy could not be restored exactly.')
+        }
+    }
+
+    if ($auditPrivilegeLease) {
+        try {
+            $phase = 'restore_process_privilege'
+            $auditPrivilegeLease.Dispose()
+            $auditPrivilegeLease = $null
+        }
+        catch {
+            $category = Get-SafeFailureCategory -Exception $_.Exception
+            Write-Host "DIAG stage=restore_process_privilege category=$category"
+            $cleanupErrors.Add('The original runner process privilege state could not be restored.')
+        }
     }
 
     foreach ($credential in $credentials.Values) {
@@ -532,7 +684,7 @@ finally {
         ''
         '- Uses two temporary accounts, two fake UDP DNS servers bound only to 127.0.0.2/127.0.0.3, and unique `.invalid` names.'
         '- Compares a `DnsQueryEx` call with an explicit loopback server to a direct UDP control under each account.'
-        '- Reads WFP connection audit event 5156 (PID/application) and correlates a live process token SID; restores the prior audit subcategory policy.'
+        '- Temporarily enables SeSecurityPrivilege on the runner process token, reads WFP event 5156 (PID/application), then restores the prior token and audit subcategory states.'
         '- Does not change adapter DNS, NRPT, HOSTS, firewall rules, or the default resolver; checks adapter DNS addresses before and after.'
         '- Event 5156 does not contain a local requester SID. A DNS API flow process token is an observation about that flow, not proof that WFP can identify the application that initiated a DNS Client request.'
         '- Two process accounts are not two WTS sessions. The explicit DNS server does not test the default resolver or establish user isolation.'
