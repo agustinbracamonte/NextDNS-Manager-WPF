@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Xml;
 using WfpDnsObserver.Core;
 
@@ -9,6 +10,7 @@ internal static class Program
 {
     private const int UsageError = 2;
     private const int ObserverError = 3;
+    private const int InconclusiveEnvironment = 5;
 
     private static async Task<int> Main(string[] args)
     {
@@ -55,6 +57,20 @@ internal static class Program
         catch (XmlException)
         {
             Console.Error.WriteLine("WFP-SNAPSHOT-ERROR category=unexpected_output");
+            return ObserverError;
+        }
+        catch (NetshExitException exception)
+        {
+            WfpNetEventCollectionState collectionState = exception.ExitCode == 1
+                ? TryReadCollectionState()
+                : WfpNetEventCollectionState.Unknown;
+            if (collectionState == WfpNetEventCollectionState.Disabled)
+            {
+                Console.WriteLine("WFP-SNAPSHOT-INCONCLUSIVE reason=diagnostic_event_collection_disabled");
+                return InconclusiveEnvironment;
+            }
+
+            Console.Error.WriteLine($"WFP-SNAPSHOT-ERROR category=netsh exit_code={exception.ExitCode} event_logging={collectionState.ToString().ToLowerInvariant()}");
             return ObserverError;
         }
         catch (Exception exception) when (exception is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -161,6 +177,38 @@ internal static class Program
 
     private static int GetExitCode(Exception exception) => exception is NetshExitException netsh ? netsh.ExitCode : -1;
 
+    private static WfpNetEventCollectionState TryReadCollectionState()
+    {
+        IntPtr engine = IntPtr.Zero;
+        IntPtr option = IntPtr.Zero;
+        try
+        {
+            uint status = FwpmEngineOpen0(IntPtr.Zero, RpcCAuthnWinnt, IntPtr.Zero, IntPtr.Zero, out engine);
+            if (status != 0 || engine == IntPtr.Zero)
+                return WfpNetEventCollectionState.Unknown;
+
+            status = FwpmEngineGetOption0(engine, FwpmEngineCollectNetEvents, out option);
+            if (status != 0 || option == IntPtr.Zero)
+                return WfpNetEventCollectionState.Unknown;
+
+            uint dataType = unchecked((uint)Marshal.ReadInt32(option));
+            int unionOffset = IntPtr.Size == 8 ? 8 : 4;
+            uint value = unchecked((uint)Marshal.ReadInt32(option, unionOffset));
+            return WfpNetEventCollectionStateDecoder.Decode(dataType, value);
+        }
+        catch (Exception exception) when (exception is DllNotFoundException or EntryPointNotFoundException or BadImageFormatException)
+        {
+            return WfpNetEventCollectionState.Unknown;
+        }
+        finally
+        {
+            if (option != IntPtr.Zero)
+                FwpmFreeMemory0(ref option);
+            if (engine != IntPtr.Zero)
+                _ = FwpmEngineClose0(engine);
+        }
+    }
+
     private static void PrintUsage()
     {
         Console.WriteLine("WFP DNS Observer (read-only)");
@@ -174,4 +222,19 @@ internal static class Program
     {
         public int ExitCode { get; } = exitCode;
     }
+
+    private const uint RpcCAuthnWinnt = 10;
+    private const uint FwpmEngineCollectNetEvents = 0;
+
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)]
+    private static extern uint FwpmEngineOpen0(IntPtr serverName, uint authnService, IntPtr authIdentity, IntPtr session, out IntPtr engineHandle);
+
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)]
+    private static extern uint FwpmEngineGetOption0(IntPtr engineHandle, uint option, out IntPtr value);
+
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)]
+    private static extern void FwpmFreeMemory0(ref IntPtr memory);
+
+    [DllImport("fwpuclnt.dll", ExactSpelling = true)]
+    private static extern uint FwpmEngineClose0(IntPtr engineHandle);
 }

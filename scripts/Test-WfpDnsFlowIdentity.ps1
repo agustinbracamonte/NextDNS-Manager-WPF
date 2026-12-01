@@ -607,17 +607,28 @@ finally {
     if ($auditPolicyCaptured -and $auditPolicyChanged) {
         $phase = 'restore_audit_policy'
         try {
-            [NextDnsWfpAuditPolicy]::Set($auditPolicyBefore)
-            $auditPolicyAfter = [NextDnsWfpAuditPolicy]::Query([Guid]'0CCE9226-69AE-11D9-BED3-505054503030')
-            if ($auditPolicyAfter.AuditingInformation -ne $auditPolicyBefore.AuditingInformation) {
-                throw 'The original WFP connection audit policy did not restore exactly.'
+            $restorePolicy = $auditPolicyBefore
+            $restoreFlags = [uint]$auditPolicyBefore.AuditingInformation
+            if ($restoreFlags -eq 0) {
+                # POLICY_AUDIT_EVENT_UNCHANGED (0) cannot clear the temporary success flag.
+                $restoreFlags = 4 # POLICY_AUDIT_EVENT_NONE
+                $restorePolicy.AuditingInformation = $restoreFlags
             }
-            $auditPolicyChanged = $false
+            [NextDnsWfpAuditPolicy]::Set($restorePolicy)
+            $auditPolicyAfter = [NextDnsWfpAuditPolicy]::Query([Guid]'0CCE9226-69AE-11D9-BED3-505054503030')
+            $observedRestoreFlags = [uint]$auditPolicyAfter.AuditingInformation
+            if ($observedRestoreFlags -ne $restoreFlags) {
+                Write-Host "DIAG stage=restore_audit_policy category=policy_state_mismatch source=$([uint]$auditPolicyBefore.AuditingInformation) expected=$restoreFlags observed=$observedRestoreFlags"
+                $cleanupErrors.Add('The previous WFP connection audit behavior could not be restored.')
+            }
+            else {
+                $auditPolicyChanged = $false
+            }
         }
         catch {
             $category = Get-SafeFailureCategory -Exception $_.Exception
             Write-Host "DIAG stage=restore_audit_policy category=$category"
-            $cleanupErrors.Add('The original WFP audit policy could not be restored exactly.')
+            $cleanupErrors.Add('The previous WFP connection audit behavior could not be restored.')
         }
     }
 
@@ -684,7 +695,7 @@ finally {
         ''
         '- Uses two temporary accounts, two fake UDP DNS servers bound only to 127.0.0.2/127.0.0.3, and unique `.invalid` names.'
         '- Compares a `DnsQueryEx` call with an explicit loopback server to a direct UDP control under each account.'
-        '- Temporarily enables SeSecurityPrivilege on the runner process token, reads WFP event 5156 (PID/application), then restores the prior token and audit subcategory states.'
+        '- Temporarily enables SeSecurityPrivilege on the runner process token, reads WFP event 5156 (PID/application), then restores the prior token and audit behavior.'
         '- Does not change adapter DNS, NRPT, HOSTS, firewall rules, or the default resolver; checks adapter DNS addresses before and after.'
         '- Event 5156 does not contain a local requester SID. A DNS API flow process token is an observation about that flow, not proof that WFP can identify the application that initiated a DNS Client request.'
         '- Two process accounts are not two WTS sessions. The explicit DNS server does not test the default resolver or establish user isolation.'

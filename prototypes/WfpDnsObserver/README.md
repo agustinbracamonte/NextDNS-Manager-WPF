@@ -12,6 +12,8 @@ La atribución describe el usuario que WFP asocia al evento. No demuestra que se
 
 `status=not-observed` significa únicamente que la consulta a la ventana del historial no devolvió eventos TCP/UDP coincidentes que el observer pudiera leer. Es un resultado inconcluso, no una prueba de ausencia de DNS, de aislamiento ni de una falla de WFP.
 
+Si `netsh` no puede enumerar eventos, el observer consulta de forma read-only la opción `FWPM_ENGINE_COLLECT_NET_EVENTS`. Solo cuando confirma que está desactivada devuelve `WFP-SNAPSHOT-INCONCLUSIVE` y el código 5. El workflow presenta un warning explícito para ese caso. Un acceso denegado, un estado no legible u otro error sigue haciendo fallar el step; el observer nunca activa la colección.
+
 ## Uso
 
 Desde la raíz del repositorio, en un runner Windows hospedado y descartable o VM de pruebas:

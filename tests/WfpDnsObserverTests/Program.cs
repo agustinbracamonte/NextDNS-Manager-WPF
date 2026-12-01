@@ -11,6 +11,7 @@ internal static class Program
             ParserCountsAndRedactsEventMetadata();
             ParserTreatsMissingAttributionAsUnknown();
             ParserRejectsExternalEntities();
+            CollectionStateIsClassifiedWithoutGuessing();
             Console.WriteLine("WFP-DNS-OBSERVER-TESTS-OK");
             return 0;
         }
@@ -77,6 +78,18 @@ internal static class Program
         }
 
         throw new InvalidOperationException("External entities must be rejected.");
+    }
+
+    private static void CollectionStateIsClassifiedWithoutGuessing()
+    {
+        Require(WfpNetEventCollectionStateDecoder.Decode(WfpNetEventCollectionStateDecoder.FwpUint32Type, 0) == WfpNetEventCollectionState.Disabled,
+            "A confirmed zero collection option should be classified as disabled.");
+        Require(WfpNetEventCollectionStateDecoder.Decode(WfpNetEventCollectionStateDecoder.FwpUint32Type, 1) == WfpNetEventCollectionState.Enabled,
+            "A confirmed one collection option should be classified as enabled.");
+        Require(WfpNetEventCollectionStateDecoder.Decode(WfpNetEventCollectionStateDecoder.FwpUint32Type, 2) == WfpNetEventCollectionState.Unknown,
+            "Unexpected option values must not be classified.");
+        Require(WfpNetEventCollectionStateDecoder.Decode(0, 0) == WfpNetEventCollectionState.Unknown,
+            "Unexpected WFP data types must not be classified.");
     }
 
     private static void Require(bool condition, string message)

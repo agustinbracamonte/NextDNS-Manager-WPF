@@ -10,7 +10,9 @@ UDP directo. Las respuestas son direcciones reservadas de documentación.
 El script habilita temporalmente `SeSecurityPrivilege` solo en el token del
 proceso del runner, activa el éxito de la subcategoría de auditoría WFP
 Filtering Platform Connection, lee eventos 5156 durante una ventana breve y
-restaura la política exacta y el estado previo del privilegio. El evento se correlaciona por PID y
+restaura el comportamiento previo de auditoría y el estado del privilegio. Si
+la consulta devuelve cero, al restaurar usa `POLICY_AUDIT_EVENT_NONE` porque
+cero significa “no cambiar” para la operación de escritura. El evento se correlaciona por PID y
 aplicación con el SID del token vivo del proceso observado. Los controles UDP
 directos deben corresponder al PID y SID de su cuenta de prueba; las consultas
 por la API DNS solo informan qué PID/token apareció para ese flujo.
