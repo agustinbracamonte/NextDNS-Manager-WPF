@@ -50,6 +50,33 @@ controlador oficial ni asumir que su licencia autoriza redistribuirlo.
 * No se debe eliminar una copia DNS sin acreditar su recuperación, ni aplicar
   restauraciones globales de forma ciega al migrar a un futuro mecanismo.
 
+## APIs investigadas para separar antes de la caché
+
+Microsoft documenta `DnsSetApplicationSettings` desde Windows 11 (compilación
+22000) para que una aplicación configure sus propios servidores, de forma
+exclusiva o como respaldo. La API se invoca por la aplicación y su firma no
+establece una política para todas las aplicaciones de una sesión. No acredita
+por sí sola separación de la caché ni protección de las aplicaciones que no
+la usan; tampoco cubre Windows 10.
+
+WFP expone `NAME_RESOLUTION_CACHE_V4/V6` y condiciones de usuario y aplicación.
+Microsoft describe estas capas como consultas de nombres recientemente
+resueltos; las condiciones disponibles no demuestran que puedan elegir el
+servidor de una consulta DNS ni sustituir su respuesta. Su existencia no es
+evidencia de separación de la caché por sesión. En contraste, la capa ALE
+Connect Redirect documenta redirección de conexiones TCP/UDP, no de resultados
+entregados por la caché sin una conexión nueva.
+
+Las pruebas de dos cuentas han observado reutilización de una respuesta de la
+caché entre procesos de cuentas distintas. No equivalen a dos sesiones WTS y
+no prueban qué ocurre en todas las configuraciones de Windows. No hay todavía
+un componente de producción capaz de garantizar el aislamiento solicitado.
+
+* https://learn.microsoft.com/en-us/windows/win32/api/windns/nf-windns-dnssetapplicationsettings
+* https://learn.microsoft.com/en-us/windows-hardware/drivers/network/run-time-filtering-layer-identifiers
+* https://learn.microsoft.com/en-us/windows/win32/fwp/filtering-conditions-available-at-each-filtering-layer
+* https://learn.microsoft.com/en-us/windows-hardware/drivers/network/using-bind-or-connect-redirection
+
 ## Prototipo sintético de política SID/sesión
 
 `prototypes/SessionSidFilteringPolicy` contiene un modelo puro que recibe

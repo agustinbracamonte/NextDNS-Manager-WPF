@@ -7,6 +7,15 @@ permissions:
   contents: read
 
 jobs:
+  interactive-session-lab:
+    name: Comprobar dos sesiones interactivas en laboratorio
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - name: Crear y verificar sesiones aisladas en runner descartable
+        shell: pwsh
+        run: ./scripts/Test-TwoInteractiveSessions.ps1
   wfp-flow-identity:
     name: Identidad de flujos DNS de prueba
     runs-on: windows-2022
