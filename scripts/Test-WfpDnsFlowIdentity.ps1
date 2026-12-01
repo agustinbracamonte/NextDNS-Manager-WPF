@@ -21,6 +21,9 @@ $auditPolicyChanged = $false
 $dnsSnapshotBefore = $null
 $dnsSnapshotCaptured = $false
 $failed = $false
+$phase = 'preflight'
+$failureStage = $null
+$failureCategory = $null
 $probeResults = [System.Collections.Generic.List[string]]::new()
 
 $auditNative = @'
@@ -177,7 +180,31 @@ function Get-TargetFlowEvents {
     @($matches)
 }
 
+function Get-SafeFailureCategory {
+    param([Parameter(Mandatory = $true)][Exception] $Exception)
+    $inner = $Exception
+    while ($inner.InnerException) { $inner = $inner.InnerException }
+    switch ($inner.GetType().Name) {
+        'UnauthorizedAccessException' { return 'access_denied' }
+        'SecurityException' { return 'security_error' }
+        'Win32Exception' { return "win32_$($inner.NativeErrorCode)" }
+        'CimException' { return 'cim_error' }
+        'ManagementException' { return 'management_error' }
+        'SocketException' { return 'socket_error' }
+        'TimeoutException' { return 'timeout' }
+        'DirectoryNotFoundException' { return 'directory_missing' }
+        'FileNotFoundException' { return 'file_missing' }
+        'CommandNotFoundException' { return 'command_unavailable' }
+        'ItemNotFoundException' { return 'item_missing' }
+        'InvalidOperationException' { return 'invalid_operation' }
+        'ArgumentException' { return 'invalid_argument' }
+        'IOException' { return 'io_error' }
+        default { return 'unexpected' }
+    }
+}
+
 try {
+    $phase = 'runner_guard'
     if ($env:GITHUB_ACTIONS -ne 'true' -or
         $env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or
         [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) {
@@ -190,6 +217,7 @@ try {
         throw 'The hosted runner must be an administrator to manage temporary accounts and audit policy.'
     }
 
+    $phase = 'probe_path'
     $runnerTempPath = [IO.Path]::GetFullPath($env:RUNNER_TEMP)
     $runnerTempPrefix = $runnerTempPath.TrimEnd([char[]]@('\', '/')) + [IO.Path]::DirectorySeparatorChar
     $resolvedProbe = [IO.Path]::GetFullPath((Resolve-Path -LiteralPath $ProbePath -ErrorAction Stop).Path)
@@ -198,9 +226,11 @@ try {
         throw 'The probe executable must be inside RUNNER_TEMP.'
     }
 
+    $phase = 'dns_snapshot_before'
     $dnsSnapshotBefore = Get-DnsAdapterSnapshot
     $dnsSnapshotCaptured = $true
 
+    $phase = 'temp_directory'
     $runId = [Guid]::NewGuid().ToString('N')
     $tempRoot = [IO.Path]::GetFullPath((Join-Path $runnerTempPath "nextdns-wfp-flow-$runId"))
     if (-not $tempRoot.StartsWith($runnerTempPrefix, [StringComparison]::OrdinalIgnoreCase) -or (Test-Path -LiteralPath $tempRoot)) {
@@ -209,6 +239,7 @@ try {
     New-Item -ItemType Directory -Path $tempRoot -ErrorAction Stop | Out-Null
     $tempRootCreated = $true
 
+    $phase = 'create_accounts'
     $localUsersGroup = Get-LocalGroup | Where-Object { $_.SID.Value -eq 'S-1-5-32-545' } | Select-Object -First 1
     if (-not $localUsersGroup) { throw 'The standard local Users group was not found.' }
     $suffix = $runId.Substring(0, 10)
@@ -237,11 +268,13 @@ try {
             if (-not $credentials.ContainsKey($labels[$index])) { $securePassword.Dispose() }
         }
     }
+    $phase = 'validate_account_sids'
     if ($createdSids.Count -ne 2 -or $createdSids[0] -eq $createdSids[1] -or
         $createdSids -contains 'S-1-5-18' -or $createdSids -contains 'S-1-5-20') {
         throw 'The two temporary app-token SIDs were not distinct from each other and built-in service identities.'
     }
 
+    $phase = 'dns_client_process'
     $dnsClientService = Get-CimInstance Win32_Service -Filter "Name='Dnscache'" -ErrorAction Stop
     if (-not $dnsClientService -or [int]$dnsClientService.ProcessId -le 0) {
         throw 'The DNS Client service did not expose a live process for flow correlation.'
@@ -249,9 +282,11 @@ try {
     $dnsClientProcessId = [int]$dnsClientService.ProcessId
     $dnsClientSid = Get-ProcessOwnerSid -ProcessId $dnsClientProcessId
 
+    $phase = 'audit_policy_read'
     $auditSubcategory = [Guid]'0CCE9226-69AE-11D9-BED3-505054503030'
     $auditPolicyBefore = [NextDnsWfpAuditPolicy]::Query($auditSubcategory)
     $auditPolicyCaptured = $true
+    $phase = 'audit_policy_enable'
     $enabledAuditPolicy = $auditPolicyBefore
     $enabledAuditPolicy.AuditingInformation = ($auditPolicyBefore.AuditingInformation -band 3) -bor 1
     [NextDnsWfpAuditPolicy]::Set($enabledAuditPolicy)
@@ -261,6 +296,7 @@ try {
         throw 'WFP connection success auditing could not be enabled for this experiment.'
     }
 
+    $phase = 'start_dns_servers'
     $serverInfo = @()
     foreach ($index in 0..1) {
         $label = $labels[$index]
@@ -279,11 +315,13 @@ try {
         $process = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @('--server', $server.Address, [string]$server.SentinelIndex, $server.Name, $server.Ready, $server.Stop)
         $serverProcesses.Add($process)
     }
+    $phase = 'wait_dns_servers'
     foreach ($server in $serverInfo) {
         $null = Wait-ForMarker -Path $server.Ready -Process $serverProcesses[$server.Label -eq 'B' ? 1 : 0]
     }
     $serverProcessIds = @($serverProcesses | ForEach-Object { [int]$_.Id })
 
+    $phase = 'start_query_processes'
     $captureStart = [DateTime]::UtcNow.AddSeconds(-1)
     foreach ($index in 0..1) {
         $label = $labels[$index]
@@ -308,6 +346,7 @@ try {
         }
     }
 
+    $phase = 'wait_query_processes'
     foreach ($worker in $workerRecords) {
         $marker = Wait-ForMarker -Path $worker.Ready -Process $worker.Process
         $markerData = @{}
@@ -318,19 +357,26 @@ try {
             -not $markerData.ContainsKey('sid') -or $markerData['sid'] -ne $worker.ExpectedSid) {
             throw 'A temporary DNS probe ran with an unexpected process or account identity.'
         }
+        $phase = 'verify_query_tokens'
         $worker.OwnerSid = Get-ProcessOwnerSid -ProcessId $worker.ProcessId
         if ($worker.OwnerSid -ne $worker.ExpectedSid) { throw 'The probe process token SID did not match its temporary account.' }
     }
 
+    $phase = 'read_5156_events'
     Start-Sleep -Milliseconds 800
     $eventXPath = "*[System[Provider[@Name='Microsoft-Windows-Security-Auditing'] and EventID=5156 and TimeCreated[@SystemTime >= '$($captureStart.ToString('o'))']] and EventData[Data[@Name='DestPort']='53' and (Data[@Name='DestAddress']='127.0.0.2' or Data[@Name='DestAddress']='127.0.0.3')]]"
     $auditEvents = @(Get-WinEvent -LogName Security -FilterXPath $eventXPath -ErrorAction SilentlyContinue)
 
+    $phase = 'correlate_flow_processes'
     foreach ($worker in $workerRecords) {
         $targetEvents = @(Get-TargetFlowEvents -Events $auditEvents -Address $worker.Address -ServerProcessIds $serverProcessIds)
         if ($worker.Mode -eq 'direct-udp') {
             $controlEvents = @($targetEvents | Where-Object { Test-EventProcessId -EventProcessId $_.Data['ProcessID'] -ProcessId $worker.ProcessId })
-            if ($controlEvents.Count -eq 0) { throw 'The direct UDP control did not produce a matching WFP 5156 event.' }
+            if ($controlEvents.Count -eq 0) {
+                $failureStage = 'verify_direct_control'
+                $failureCategory = 'wfp_event_not_found'
+                throw 'The direct UDP control did not produce a matching WFP 5156 event.'
+            }
             foreach ($event in $controlEvents) {
                 $ownerSid = Get-ProcessOwnerSid -ProcessId $worker.ProcessId
                 if ($ownerSid -ne $worker.ExpectedSid) { throw 'The direct UDP WFP process identity did not match the control account.' }
@@ -350,6 +396,9 @@ try {
 
         if ($targetEvents.Count -eq 0) {
             $probeResults.Add("dns_api=$($worker.Label) flow=not_observed")
+            $failureStage = 'observe_dns_api_flow'
+            $failureCategory = 'wfp_event_not_found'
+            Write-Host "DIAG stage=$failureStage category=$failureCategory"
             $failed = $true
             continue
         }
@@ -379,9 +428,13 @@ try {
 }
 catch {
     $failed = $true
+    if (-not $failureStage) { $failureStage = $phase }
+    if (-not $failureCategory) { $failureCategory = Get-SafeFailureCategory -Exception $_.Exception }
+    Write-Host "DIAG stage=$failureStage category=$failureCategory"
     Write-Host 'FAIL: the WFP DNS flow experiment could not complete; raw identities were omitted.'
 }
 finally {
+    $phase = 'cleanup_query_processes'
     foreach ($worker in $workerRecords) {
         try { Set-Content -LiteralPath $worker.Release -Value 'release' -Encoding Ascii -ErrorAction SilentlyContinue }
         catch { }
@@ -417,6 +470,7 @@ finally {
     }
 
     if ($auditPolicyCaptured) {
+        $phase = 'restore_audit_policy'
         try {
             [NextDnsWfpAuditPolicy]::Set($auditPolicyBefore)
             $auditPolicyAfter = [NextDnsWfpAuditPolicy]::Query([Guid]'0CCE9226-69AE-11D9-BED3-505054503030')
@@ -447,6 +501,7 @@ finally {
     }
 
     if ($dnsSnapshotCaptured) {
+        $phase = 'dns_snapshot_after'
         try {
             $dnsSnapshotAfter = Get-DnsAdapterSnapshot
             if ($dnsSnapshotAfter -cne $dnsSnapshotBefore) {
@@ -492,6 +547,7 @@ finally {
 }
 
 if ($cleanupErrors.Count -gt 0) { $failed = $true }
+if ($cleanupErrors.Count -gt 0) { Write-Host "DIAG stage=cleanup category=cleanup_incomplete count=$($cleanupErrors.Count)" }
 if ($failed) { exit 1 }
 Write-Host 'PASS: WFP 5156 flow observations collected with direct UDP SID controls; no DNS adapter setting changed.'
 Write-Host 'LIMIT: this does not show that a WFP filter identifies the original DNS Client requester.'
