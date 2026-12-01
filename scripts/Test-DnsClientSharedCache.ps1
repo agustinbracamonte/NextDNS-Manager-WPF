@@ -172,7 +172,7 @@ function Get-SafeProbeFailureCategory {
         switch ($Matches[1]) {
             'udp53_address_in_use' { return 'udp53_bind_address_in_use' }
             'udp53_access_denied' { return 'udp53_bind_access_denied' }
-            'socket' { return 'udp53_bind_socket_error' }
+            'socket' { return 'probe_socket_error' }
             'access_denied' { return 'probe_access_denied' }
             'invalid_dns_reply' { return 'invalid_dns_reply' }
             'invalid_argument' { return 'invalid_argument' }
@@ -240,16 +240,44 @@ function Restore-DnsServer {
 
 function Get-ResultFromProbeOutput {
     param([string] $Path)
-    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { throw 'query_output_missing' }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { $script:failureCategory = 'query_output_missing'; throw 'query_output_missing' }
     $lines = [IO.File]::ReadAllLines($Path)
     if ($lines.Count -ne 2 -or $lines[0] -cne 'CACHE_PROBE_IDENTITY=ok') {
+        $script:failureCategory = 'query_output_invalid'
         throw 'query_output_invalid'
     }
     $answerLine = [string]$lines[1]
-    if ($answerLine -notmatch '^CACHE_PROBE_ANSWERS=(.+)$') { throw 'query_output_invalid' }
+    if ($answerLine -notmatch '^CACHE_PROBE_ANSWERS=(.+)$') { $script:failureCategory = 'query_output_invalid'; throw 'query_output_invalid' }
     $addresses = @($Matches[1] -split ',' | Where-Object { $_ })
-    if ($addresses.Count -eq 0) { throw 'query_answers_missing' }
+    if ($addresses.Count -eq 0) { $script:failureCategory = 'query_answers_missing'; throw 'query_answers_missing' }
     [pscustomobject]@{ Addresses = $addresses; HasFirstIpv4 = $addresses -contains '192.0.2.11'; HasSecondIpv4 = $addresses -contains '192.0.2.22' }
+}
+
+function Get-DnsServerLogLines {
+    param([Parameter(Mandatory = $true)][string] $Path)
+    $deadline = [DateTime]::UtcNow.AddSeconds(2)
+    do {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+        try { return @([IO.File]::ReadAllLines($Path)) }
+        catch [IO.IOException] { Start-Sleep -Milliseconds 50 }
+    } while ([DateTime]::UtcNow -lt $deadline)
+    $script:failureCategory = 'server_log_unavailable'
+    throw 'server_log_unavailable'
+}
+
+function Wait-ForDnsServerLogLine {
+    param(
+        [Parameter(Mandatory = $true)][string] $Path,
+        [Parameter(Mandatory = $true)][string] $ExpectedLine,
+        [int] $TimeoutSeconds = 5
+    )
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    do {
+        $lines = Get-DnsServerLogLines -Path $Path
+        if (@($lines | Where-Object { $_ -ceq $ExpectedLine }).Count -gt 0) { return $true }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $deadline)
+    return $false
 }
 
 function New-TemporaryPassword {
@@ -287,13 +315,22 @@ function Start-ProbeProcess {
 }
 
 function Wait-ForProcess {
-    param([Parameter(Mandatory = $true)][System.Diagnostics.Process] $Process, [int] $TimeoutSeconds = 35)
+    param(
+        [Parameter(Mandatory = $true)][System.Diagnostics.Process] $Process,
+        [Parameter(Mandatory = $true)][string] $StderrPath,
+        [int] $TimeoutSeconds = 35
+    )
     if (-not $Process.WaitForExit($TimeoutSeconds * 1000)) {
         try { Stop-Process -Id $Process.Id -Force -ErrorAction SilentlyContinue } catch { }
+        $script:failureCategory = 'probe_process_timeout'
         throw 'probe_process_timeout'
     }
     $Process.Refresh()
-    if ($Process.ExitCode -ne 0) { throw 'probe_process_failed' }
+    if ($Process.ExitCode -ne 0) {
+        $script:failureCategory = Get-SafeProbeFailureCategory -Path $StderrPath
+        if (-not $script:failureCategory) { $script:failureCategory = 'probe_process_failed' }
+        throw 'probe_process_failed'
+    }
 }
 
 try {
@@ -432,14 +469,16 @@ try {
     $processA = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @('--query', $queryName, $createdSids[0]) `
         -StdoutPath $queryPaths.A.Stdout -StderrPath $queryPaths.A.Stderr -Credential $credentials.A
     $processes.Add($processA)
-    Wait-ForProcess -Process $processA
+    Wait-ForProcess -Process $processA -StderrPath $queryPaths.A.Stderr
     $answerA = Get-ResultFromProbeOutput -Path $queryPaths.A.Stdout
     if (-not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($queryPaths.A.Stderr)) -or -not $answerA.HasFirstIpv4) {
+        $failureCategory = 'account_a_answer_invalid'
         throw 'account_a_answer_invalid'
     }
-    Start-Sleep -Milliseconds 250
-    $serverLinesBeforeSwitch = if (Test-Path -LiteralPath $serverFiles.Log) { [IO.File]::ReadAllLines($serverFiles.Log) } else { @() }
-    if (@($serverLinesBeforeSwitch | Where-Object { $_ -ceq 'before;A' }).Count -eq 0) { throw 'fake_dns_did_not_receive_a_query' }
+    if (-not (Wait-ForDnsServerLogLine -Path $serverFiles.Log -ExpectedLine 'before;A')) {
+        $failureCategory = 'fake_dns_query_log_not_observed'
+        throw 'fake_dns_did_not_receive_a_query'
+    }
 
     $phase = 'switch_dns_answer'
     [IO.File]::WriteAllText($serverFiles.Switch, 'switch', [Text.Encoding]::ASCII)
@@ -448,12 +487,15 @@ try {
     $processB = Start-ProbeProcess -FilePath $resolvedProbe -Arguments @('--query', $queryName, $createdSids[1]) `
         -StdoutPath $queryPaths.B.Stdout -StderrPath $queryPaths.B.Stderr -Credential $credentials.B
     $processes.Add($processB)
-    Wait-ForProcess -Process $processB
+    Wait-ForProcess -Process $processB -StderrPath $queryPaths.B.Stderr
     $answerB = Get-ResultFromProbeOutput -Path $queryPaths.B.Stdout
-    if (-not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($queryPaths.B.Stderr))) { throw 'account_b_query_error_output' }
+    if (-not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($queryPaths.B.Stderr))) {
+        $failureCategory = 'account_b_query_error_output'
+        throw 'account_b_query_error_output'
+    }
     Start-Sleep -Milliseconds 250
 
-    $serverLinesAfterB = if (Test-Path -LiteralPath $serverFiles.Log) { [IO.File]::ReadAllLines($serverFiles.Log) } else { @() }
+    $serverLinesAfterB = Get-DnsServerLogLines -Path $serverFiles.Log
     $queriesAfterSwitch = @($serverLinesAfterB | Where-Object { $_ -ceq 'after;A' }).Count
     if ($answerB.HasFirstIpv4 -and -not $answerB.HasSecondIpv4 -and $queriesAfterSwitch -eq 0) {
         $probeResult = 'shared_cache_observed'
@@ -464,6 +506,7 @@ try {
         Write-Host 'RESULT: la cuenta B obtuvo el nuevo centinela del DNS de prueba; no se observó reutilización de esa entrada A.'
     }
     else {
+        $failureCategory = 'cache_result_inconsistent'
         throw 'cache_result_inconsistent'
     }
 }

@@ -77,10 +77,12 @@ internal static class Program
                     continue;
                 }
 
-                server.Send(response, response.Length, source);
                 string phase = switched ? "after" : "before";
                 string type = queryType == DnsTypeA ? "A" : "AAAA";
                 File.AppendAllText(logFile, $"{phase};{type}{Environment.NewLine}", Encoding.ASCII);
+                // Persist the observation before answering so the client cannot
+                // finish before the runner can verify that this query reached us.
+                server.Send(response, response.Length, source);
             }
             catch (SocketException exception) when (exception.SocketErrorCode is SocketError.TimedOut or SocketError.WouldBlock)
             {
