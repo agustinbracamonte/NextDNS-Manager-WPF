@@ -713,5 +713,13 @@ finally {
 if ($cleanupErrors.Count -gt 0) { $failed = $true }
 if ($cleanupErrors.Count -gt 0) { Write-Host "DIAG stage=cleanup category=cleanup_incomplete count=$($cleanupErrors.Count)" }
 if ($failed) { exit 1 }
+foreach ($result in $probeResults) {
+    if ($result -match '^control=([AB]) flow_process_sid=caller direct_pid_match=true$') {
+        Write-Host "RESULT control=$($Matches[1]) flow_process_sid=caller direct_pid_match=true"
+    }
+    elseif ($result -match '^dns_api=([AB]) flow_sid=(caller_sid|dns_client_service_sid|other_process_sid|unavailable) ') {
+        Write-Host "RESULT dns_api=$($Matches[1]) flow_sid=$($Matches[2])"
+    }
+}
 Write-Host 'PASS: WFP 5156 flow observations collected with direct UDP SID controls; no DNS adapter setting changed.'
 Write-Host 'LIMIT: this does not show that a WFP filter identifies the original DNS Client requester.'
