@@ -211,35 +211,39 @@ function Get-RdpStateLabel([int] $state) {
 
 function Test-LoopbackTcpPort([string] $address, [int] $port) {
     $client = $null
+    $status = 'error'
     try {
         $parsedAddress = [Net.IPAddress]::Parse($address)
         $client = [Net.Sockets.TcpClient]::new($parsedAddress.AddressFamily)
         $connect = $client.ConnectAsync($parsedAddress, $port)
-        if (-not $connect.Wait(1500)) { return 'timeout' }
-        $connect.GetAwaiter().GetResult()
-        return 'connected'
+        if ($connect.Wait(1500)) {
+            $null = $connect.GetAwaiter().GetResult()
+            $status = 'connected'
+        }
+        else { $status = 'timeout' }
     }
     catch [Net.Sockets.SocketException] {
-        switch ($_.Exception.SocketErrorCode) {
-            ([Net.Sockets.SocketError]::ConnectionRefused) { return 'refused' }
-            ([Net.Sockets.SocketError]::TimedOut) { return 'timeout' }
-            ([Net.Sockets.SocketError]::AccessDenied) { return 'denied' }
-            default { return 'socket_error' }
+        $status = switch ($_.Exception.SocketErrorCode) {
+            ([Net.Sockets.SocketError]::ConnectionRefused) { 'refused' }
+            ([Net.Sockets.SocketError]::TimedOut) { 'timeout' }
+            ([Net.Sockets.SocketError]::AccessDenied) { 'denied' }
+            default { 'socket_error' }
         }
     }
     catch [AggregateException] {
         $baseException = $_.Exception.GetBaseException()
         if ($baseException -is [Net.Sockets.SocketException]) {
-            switch ($baseException.SocketErrorCode) {
-                ([Net.Sockets.SocketError]::ConnectionRefused) { return 'refused' }
-                ([Net.Sockets.SocketError]::TimedOut) { return 'timeout' }
-                ([Net.Sockets.SocketError]::AccessDenied) { return 'denied' }
+            $status = switch ($baseException.SocketErrorCode) {
+                ([Net.Sockets.SocketError]::ConnectionRefused) { 'refused' }
+                ([Net.Sockets.SocketError]::TimedOut) { 'timeout' }
+                ([Net.Sockets.SocketError]::AccessDenied) { 'denied' }
+                default { 'socket_error' }
             }
         }
-        return 'socket_error'
     }
-    catch { return 'error' }
-    finally { if ($client) { $client.Dispose() } }
+    catch { $status = 'error' }
+    finally { if ($client) { $null = $client.Dispose() } }
+    return [string]$status
 }
 
 function Get-SafeEventIdSummary([string] $logName, [datetime] $startTime) {
@@ -292,6 +296,7 @@ function Write-SafeRdpFailureDiagnostics(
     [int] $port,
     [string[]] $loopbackAddresses,
     [System.Diagnostics.Process[]] $clientProcesses,
+    [int[]] $baselineMstscProcessIds,
     [datetime] $probeStartedAt
 ) {
     try {
@@ -334,14 +339,23 @@ function Write-SafeRdpFailureDiagnostics(
 
     $loopbackResults = foreach ($address in $loopbackAddresses) {
         $label = if ([string]$address -eq '127.0.0.1') { 'primary' } else { 'secondary' }
-        '{0}={1}' -f $label, (Test-LoopbackTcpPort -address $address -port $port)
+        $result = Test-LoopbackTcpPort -address $address -port $port
+        $resultParts = @($result | ForEach-Object { [string]$_ })
+        $resultText = if ($resultParts.Count -eq 0) { 'no_result' } else { $resultParts -join ',' }
+        '{0}={1}' -f $label, $resultText
     }
     Write-Host ('DIAG rdp_loopback_tcp {0}' -f ($loopbackResults -join ' '))
 
     try {
-        $clientIds = @($clientProcesses | Where-Object {
+        $trackedClientIds = @($clientProcesses | Where-Object {
             try { $_.Refresh(); -not $_.HasExited } catch { $false }
         } | ForEach-Object { [int]$_.Id })
+        $newMstscIds = @(
+            Get-Process -Name 'mstsc' -ErrorAction SilentlyContinue | Where-Object {
+                $baselineMstscProcessIds -notcontains [int]$_.Id
+            } | ForEach-Object { [int]$_.Id }
+        )
+        $clientIds = @(($trackedClientIds + $newMstscIds) | Sort-Object -Unique)
         $clientConnections = @(
             Get-NetTCPConnection -RemotePort $port -ErrorAction SilentlyContinue | Where-Object {
                 $clientIds -contains [int]$_.OwningProcess -and $loopbackAddresses -contains [string]$_.RemoteAddress
@@ -367,7 +381,8 @@ function Wait-ForActiveSession([string] $userName, [int] $timeoutSeconds, [datet
         Start-Sleep -Seconds 1
     } while ([DateTime]::UtcNow -lt $deadline)
     Write-SafeRdpFailureDiagnostics -probeUserNames $accountNames -runnerSessionId ([System.Diagnostics.Process]::GetCurrentProcess().SessionId) `
-        -port $rdpPort -loopbackAddresses $addresses -clientProcesses @($clientProcesses) -probeStartedAt $probeStartedAt
+        -port $rdpPort -loopbackAddresses $addresses -clientProcesses @($clientProcesses) `
+        -baselineMstscProcessIds $baselineMstscProcessIds -probeStartedAt $probeStartedAt
     foreach ($client in $clientProcesses) {
         $client.Refresh()
         if ($client.HasExited) { Write-Host ("Cliente RDP terminó; código={0}." -f $client.ExitCode) }
@@ -469,7 +484,6 @@ try {
         New-ItemProperty -LiteralPath $rdpRegistry -Name fDenyTSConnections -PropertyType DWord -Value 0 | Out-Null
     }
 
-    $probeStartedAt = Get-Date
     foreach ($index in 0..1) {
         $userName = $accountNames[$index]
         $passwordText = New-TemporaryPassword
@@ -511,6 +525,10 @@ try {
     if (-not $resolvedTempRoot.StartsWith($resolvedRunnerPrefix, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'La carpeta temporal resuelta salió de RUNNER_TEMP; se cancela.'
     }
+    $probeStartedAt = Get-Date
+    $baselineMstscProcessIds = @(
+        Get-Process -Name 'mstsc' -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id }
+    )
     foreach ($index in 0..1) {
         $rdpFile = Join-Path $tempRoot "session-$index.rdp"
         @(
