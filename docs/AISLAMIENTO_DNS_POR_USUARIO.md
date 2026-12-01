@@ -50,6 +50,44 @@ controlador oficial ni asumir que su licencia autoriza redistribuirlo.
 * No se debe eliminar una copia DNS sin acreditar su recuperación, ni aplicar
   restauraciones globales de forma ciega al migrar a un futuro mecanismo.
 
+## Prototipo sintético de política SID/sesión
+
+`prototypes/SessionSidFilteringPolicy` contiene un modelo puro que recibe
+metadatos sintéticos y decide entre dejar el flujo intacto o asignar un perfil
+para el par SID/sesión. El modelo no consulta Windows, no inspecciona paquetes,
+no usa WFP, no cambia DNS ni se conecta a la aplicación o al servicio. Las
+pruebas de `tests/SessionSidFilteringPolicyTests` solo ejercitan entradas
+artificiales. Identidad desconocida, no confiable, no asignada o fuera del par
+SID/sesión seleccionado produce `NoRedirect`: no bloquea DNS ajeno ni modifica
+el flujo, incluida otra cuenta en la misma sesión. Esto tampoco garantiza
+protección para el usuario seleccionado cuando no se puede atribuir su consulta.
+
+El modelo distingue dos casos que no se deben tratar como equivalentes:
+
+* **Flujo propio de un proceso per-user:** si el punto de captura puede
+  acreditar el SID y el ID de sesión del propietario del flujo, la política
+  busca una asignación exacta para ambos valores. Aquí significa un flujo DNS
+  o DoH que el propio proceso emite; que una app solicite una resolución no
+  implica que sea propietaria del flujo de salida, pues Windows DNS Client
+  puede atenderla. La prueba sintética no demuestra que WFP entregue esa
+  identidad en producción.
+* **Flujo de Windows DNS Client (`Dnscache`):** el propietario del flujo puede
+  ser el servicio compartido, no la aplicación que pidió resolver el nombre.
+  Por eso el prototipo ignora ese propietario para seleccionar perfil y exige
+  metadatos confiables del solicitante original. Si no están disponibles,
+  deja el flujo intacto; no supone que el SID del servicio identifique a un
+  usuario. Un hit de caché puede no generar un flujo DNS de salida que el filtro
+  pueda evaluar.
+
+Los indicadores de identidad confiable del prototipo son datos sintéticos de
+entrada, no una fuente ni una validación de identidad implementada.
+
+Esta política solo explora el comportamiento deseado ante datos ya atribuidos.
+No acredita que Windows conserve la identidad del solicitante al pasar por
+`Dnscache`, ni que un driver WFP pueda recuperarla. No hay driver ni filtro
+instalado o implementado por este prototipo, y no constituye aislamiento DNS
+por usuario.
+
 ## Validación mínima antes de publicar
 
 Usar una instalación Windows desechable con al menos dos sesiones de usuarios
@@ -71,6 +109,28 @@ adaptador antes y después de toda la prueba.
 
 No publicar una versión con garantía de aislamiento hasta que se completen estas
 pruebas en el mecanismo realmente implementado. Registrar límites de cobertura.
+
+## Observer experimental WFP
+
+`prototypes/WfpDnsObserver` lee, sin cambiarlo, el historial existente con
+`netsh wfp show netevents` y resume eventos TCP/UDP con puerto remoto 53. No
+activa la recolección, no registra filtros ni callouts y no instala un driver.
+El workflow manual lo consulta solo en un runner Windows efímero; el uso local
+se limita a `--help` y `--self-test`.
+
+Microsoft documenta que los encabezados de net events pueden llevar `userId` y
+`appId`, y que WFP Logging registra principalmente paquetes descartados e
+incidencias IPsec. La salida usa alias de usuario por ejecución y no muestra SID,
+ruta de aplicación ni nombre DNS. Si no aparecen eventos, el resultado es
+inconcluso: no prueba que no hubiera consultas o que una identidad no se haya
+propagado a través de DNS Client. Tampoco es evidencia de aislamiento por sesión.
+
+Referencias oficiales:
+
+* https://learn.microsoft.com/en-us/windows/win32/fwp/logging
+* https://learn.microsoft.com/en-us/windows-server/administration/windows-commands/netsh-wfp
+* https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_net_event_header2
+* https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_net_event_enum_template0
 
 ## Referencias
 

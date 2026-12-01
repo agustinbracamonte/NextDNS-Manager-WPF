@@ -42,7 +42,10 @@ Los probes son aplicaciones de consola que hacen aserciones y devuelven un códi
 dotnet run --project .\tests\BrokerProbe\BrokerProbe.csproj
 dotnet run --project .\tests\NextDnsApiProbe\NextDnsApiProbe.csproj
 dotnet run --project .\tests\UpdateProbe\UpdateProbe.csproj
+dotnet run --project .\tests\WfpDnsObserverTests\WfpDnsObserverTests.csproj
 ```
+
+`WfpDnsObserverTests` valida XML sintético; no abre sockets ni invoca WFP. El snapshot de eventos WFP se ejecuta únicamente con el workflow manual `WFP DNS observer (runner efímero)`. En local, limita el prototipo WFP a `--help` y `--self-test`; no consultes el historial WFP de un equipo de producción. Más detalles en `prototypes/WfpDnsObserver/README.md`.
 
 Para `NextDnsApiProbe` hace falta que el build de la referencia WPF pueda validar `nextdns.exe`; ejecuta primero `Prepare-NextDNSCli.ps1`. `BrokerProbe` y `UpdateProbe` no necesitan una clave API ni el servicio en ejecución.
 

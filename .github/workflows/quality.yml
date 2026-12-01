@@ -99,3 +99,18 @@ jobs:
         run: |
           dotnet run --project tests/UserScopedDohProbeTests/UserScopedDohProbeTests.csproj -c Release
           if ($LASTEXITCODE -ne 0) { throw 'Fallaron las pruebas de la consulta experimental.' }
+      - name: Probar política experimental de identidad
+        shell: pwsh
+        run: |
+          dotnet run --project tests/SessionSidFilteringPolicyTests/SessionSidFilteringPolicyTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Fallaron las pruebas de la política experimental.' }
+      - name: Probar observador WFP con datos sintéticos
+        shell: pwsh
+        run: |
+          dotnet run --project tests/WfpDnsObserverTests/WfpDnsObserverTests.csproj -c Release
+          if ($LASTEXITCODE -ne 0) { throw 'Fallaron las pruebas del observador WFP.' }
+      - name: Consultar eventos WFP existentes en runner descartable
+        shell: pwsh
+        run: |
+          dotnet run --project prototypes/WfpDnsObserver/WfpDnsObserver/WfpDnsObserver.csproj -c Release -- --snapshot --window-seconds 60
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo consultar el historial WFP.' }

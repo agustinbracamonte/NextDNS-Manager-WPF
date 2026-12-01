@@ -1,0 +1,30 @@
+name: WFP DNS observer (runner efímero)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    name: Consultar historial WFP de DNS
+    runs-on: windows-2022
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - name: Ejecutar pruebas offline
+        shell: pwsh
+        run: |
+          dotnet run --project tests/WfpDnsObserverTests/WfpDnsObserverTests.csproj --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'Fallaron las pruebas offline del parser WFP.' }
+          dotnet run --project prototypes/WfpDnsObserver/WfpDnsObserver/WfpDnsObserver.csproj --configuration Release -- --self-test
+          if ($LASTEXITCODE -ne 0) { throw 'Falló el autodiagnóstico offline del observer WFP.' }
+      - name: Consultar eventos existentes sin cambiar la configuración
+        shell: pwsh
+        run: |
+          dotnet run --project prototypes/WfpDnsObserver/WfpDnsObserver/WfpDnsObserver.csproj --configuration Release -- --snapshot --window-seconds 60
+          if ($LASTEXITCODE -ne 0) { throw 'No se pudo leer el historial diagnóstico WFP en el runner.' }
