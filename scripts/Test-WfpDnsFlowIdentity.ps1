@@ -608,17 +608,18 @@ finally {
         $phase = 'restore_audit_policy'
         try {
             $restorePolicy = $auditPolicyBefore
-            $restoreFlags = [uint]$auditPolicyBefore.AuditingInformation
-            if ($restoreFlags -eq 0) {
+            $sourceFlags = [uint]$auditPolicyBefore.AuditingInformation
+            $restoreSetFlags = $sourceFlags
+            if ($sourceFlags -eq 0) {
                 # POLICY_AUDIT_EVENT_UNCHANGED (0) cannot clear the temporary success flag.
-                $restoreFlags = 4 # POLICY_AUDIT_EVENT_NONE
-                $restorePolicy.AuditingInformation = $restoreFlags
+                $restoreSetFlags = 4 # POLICY_AUDIT_EVENT_NONE
+                $restorePolicy.AuditingInformation = $restoreSetFlags
             }
             [NextDnsWfpAuditPolicy]::Set($restorePolicy)
             $auditPolicyAfter = [NextDnsWfpAuditPolicy]::Query([Guid]'0CCE9226-69AE-11D9-BED3-505054503030')
             $observedRestoreFlags = [uint]$auditPolicyAfter.AuditingInformation
-            if ($observedRestoreFlags -ne $restoreFlags) {
-                Write-Host "DIAG stage=restore_audit_policy category=policy_state_mismatch source=$([uint]$auditPolicyBefore.AuditingInformation) expected=$restoreFlags observed=$observedRestoreFlags"
+            if ($observedRestoreFlags -ne $sourceFlags) {
+                Write-Host "DIAG stage=restore_audit_policy category=policy_state_mismatch source=$sourceFlags set=$restoreSetFlags observed=$observedRestoreFlags"
                 $cleanupErrors.Add('The previous WFP connection audit behavior could not be restored.')
             }
             else {

@@ -12,6 +12,7 @@ internal static class Program
             ParserTreatsMissingAttributionAsUnknown();
             ParserRejectsExternalEntities();
             CollectionStateIsClassifiedWithoutGuessing();
+            NetshFailuresAreSanitizedAndClassified();
             Console.WriteLine("WFP-DNS-OBSERVER-TESTS-OK");
             return 0;
         }
@@ -90,6 +91,37 @@ internal static class Program
             "Unexpected option values must not be classified.");
         Require(WfpNetEventCollectionStateDecoder.Decode(0, 0) == WfpNetEventCollectionState.Unknown,
             "Unexpected WFP data types must not be classified.");
+    }
+
+    private static void NetshFailuresAreSanitizedAndClassified()
+    {
+        NetshFailureDiagnosis disabled = NetshFailureSanitizer.Classify("FWP error 0x80320013", string.Empty, null);
+        Require(disabled.Reason == NetshFailureReason.EventCollectionDisabled && disabled.IsInconclusive,
+            "A documented disabled-events status should be inconclusive.");
+
+        NetshFailureDiagnosis denied = NetshFailureSanitizer.Classify(string.Empty, "Access is denied.", null);
+        Require(denied.Reason == NetshFailureReason.AccessDenied && denied.IsInconclusive,
+            "An access denial should be reported as an inconclusive environment result.");
+
+        NetshFailureDiagnosis noEvents = NetshFailureSanitizer.Classify(string.Empty, string.Empty,
+            "<wfpEvents><netEvents numItems=\"0\" /></wfpEvents>");
+        Require(noEvents.Reason == NetshFailureReason.NoMatchingEvents && noEvents.IsInconclusive,
+            "A valid empty XML result should be inconclusive.");
+
+        NetshFailureDiagnosis invalidCommand = NetshFailureSanitizer.Classify("Invalid parameter.", string.Empty, null);
+        Require(invalidCommand.Reason == NetshFailureReason.InvalidCommand && !invalidCommand.IsInconclusive,
+            "An invalid command must remain an error.");
+
+        const string privateSid = "S-1-5-21-111-222-333-1001";
+        const string privatePath = "C:\\Users\\private\\browser.exe";
+        NetshFailureDiagnosis unknown = NetshFailureSanitizer.Classify(privateSid + privatePath, string.Empty, "not xml");
+        string sanitized = unknown.ToSanitizedText();
+        Require(unknown.Reason == NetshFailureReason.Unknown && !unknown.IsInconclusive,
+            "Unknown failures must remain errors.");
+        Require(!sanitized.Contains(privateSid, StringComparison.Ordinal) && !sanitized.Contains(privatePath, StringComparison.Ordinal),
+            "Sanitized diagnostics must not echo raw stream content.");
+        Require(sanitized.Contains("stdout_chars=", StringComparison.Ordinal),
+            "Sanitized diagnostics should retain stream lengths for troubleshooting.");
     }
 
     private static void Require(bool condition, string message)

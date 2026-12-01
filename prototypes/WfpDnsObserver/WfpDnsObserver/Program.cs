@@ -64,13 +64,16 @@ internal static class Program
             WfpNetEventCollectionState collectionState = exception.ExitCode == 1
                 ? TryReadCollectionState()
                 : WfpNetEventCollectionState.Unknown;
-            if (collectionState == WfpNetEventCollectionState.Disabled)
+            if (collectionState == WfpNetEventCollectionState.Disabled || exception.Diagnosis.IsInconclusive)
             {
-                Console.WriteLine("WFP-SNAPSHOT-INCONCLUSIVE reason=diagnostic_event_collection_disabled");
+                string reason = collectionState == WfpNetEventCollectionState.Disabled
+                    ? "diagnostic_event_collection_disabled"
+                    : exception.Diagnosis.Reason.ToString().ToLowerInvariant();
+                Console.WriteLine($"WFP-SNAPSHOT-INCONCLUSIVE reason={reason} {exception.Diagnosis.ToSanitizedText()}");
                 return InconclusiveEnvironment;
             }
 
-            Console.Error.WriteLine($"WFP-SNAPSHOT-ERROR category=netsh exit_code={exception.ExitCode} event_logging={collectionState.ToString().ToLowerInvariant()}");
+            Console.Error.WriteLine($"WFP-SNAPSHOT-ERROR category=netsh exit_code={exception.ExitCode} event_logging={collectionState.ToString().ToLowerInvariant()} {exception.Diagnosis.ToSanitizedText()}");
             return ObserverError;
         }
         catch (Exception exception) when (exception is IOException or InvalidOperationException or System.ComponentModel.Win32Exception)
@@ -129,10 +132,16 @@ internal static class Program
             try
             {
                 await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-                _ = await stdoutTask.ConfigureAwait(false);
-                _ = await stderrTask.ConfigureAwait(false);
+                string stdout = await stdoutTask.ConfigureAwait(false);
+                string stderr = await stderrTask.ConfigureAwait(false);
                 if (process.ExitCode != 0)
-                    throw new NetshExitException(process.ExitCode);
+                {
+                    string? output = File.Exists(outputPath)
+                        ? await File.ReadAllTextAsync(outputPath, timeout.Token).ConfigureAwait(false)
+                        : null;
+                    NetshFailureDiagnosis diagnosis = NetshFailureSanitizer.Classify(stdout, stderr, output);
+                    throw new NetshExitException(process.ExitCode, diagnosis);
+                }
 
                 if (!File.Exists(outputPath))
                     throw new IOException("netsh did not create its event output file.");
@@ -218,9 +227,10 @@ internal static class Program
         Console.WriteLine("The snapshot reads only the existing WFP event log; it does not enable logging or add filters.");
     }
 
-    private sealed class NetshExitException(int exitCode) : IOException
+    private sealed class NetshExitException(int exitCode, NetshFailureDiagnosis diagnosis) : IOException
     {
         public int ExitCode { get; } = exitCode;
+        public NetshFailureDiagnosis Diagnosis { get; } = diagnosis;
     }
 
     private const uint RpcCAuthnWinnt = 10;

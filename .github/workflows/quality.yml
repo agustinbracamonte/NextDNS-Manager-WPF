@@ -132,7 +132,7 @@ jobs:
           dotnet run --project prototypes/WfpDnsObserver/WfpDnsObserver/WfpDnsObserver.csproj -c Release -- --snapshot --window-seconds 60
           $observerExitCode = $LASTEXITCODE
           if ($observerExitCode -eq 5) {
-            Write-Warning 'WFP-SNAPSHOT-INCONCLUSIVE: la colección diagnóstica está desactivada; esto no valida aislamiento DNS.'
+            Write-Warning 'WFP-SNAPSHOT-INCONCLUSIVE: la salida anterior identifica el motivo; esto no valida aislamiento DNS.'
           } elseif ($observerExitCode -ne 0) {
             throw "Falló la consulta del historial WFP (exit_code=$observerExitCode)."
           }
