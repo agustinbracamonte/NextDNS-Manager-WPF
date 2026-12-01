@@ -2,7 +2,7 @@
 
 Prototipo de consola **solo de observación**. Consulta el historial de eventos de diagnóstico que WFP ya tenga disponible con `netsh wfp show netevents`, limitado a eventos con puerto remoto 53 y una ventana reciente. Resume TCP/UDP, tipo classify y presencia de identidad de usuario.
 
-El programa no inicia una captura, no cambia opciones globales de WFP, no agrega filtros ni callouts, no instala drivers, no modifica DNS, adaptadores, firewall, `HOSTS` ni el registro. No forma parte del instalador. No requiere ni distribuye un driver.
+El programa no inicia una captura, no cambia opciones globales de WFP, no agrega filtros ni callouts, no instala drivers, no modifica DNS, adaptadores, firewall, `HOSTS` ni el registro. `netsh` escribe su XML de salida en un archivo temporal aleatorio; el observer lo lee en memoria y lo elimina en `finally`, sin mostrarlo ni adjuntarlo como artefacto. No forma parte del instalador. No requiere ni distribuye un driver.
 
 ## Alcance de la atribución
 

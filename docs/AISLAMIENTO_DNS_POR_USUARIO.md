@@ -116,7 +116,9 @@ pruebas en el mecanismo realmente implementado. Registrar límites de cobertura.
 `netsh wfp show netevents` y resume eventos TCP/UDP con puerto remoto 53. No
 activa la recolección, no registra filtros ni callouts y no instala un driver.
 El workflow manual lo consulta solo en un runner Windows efímero; el uso local
-se limita a `--help` y `--self-test`.
+se limita a `--help` y `--self-test`. Para obtener el XML, `netsh` lo escribe en
+un archivo temporal aleatorio que el observer lee en memoria y elimina en
+`finally`; no se imprime ni se adjunta el XML bruto.
 
 Microsoft documenta que los encabezados de net events pueden llevar `userId` y
 `appId`, y que WFP Logging registra principalmente paquetes descartados e

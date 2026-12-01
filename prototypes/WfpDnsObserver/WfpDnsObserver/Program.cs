@@ -82,44 +82,57 @@ internal static class Program
 
     private static async Task<string> ReadNetEventsAsync(int windowSeconds)
     {
-        using var process = new Process
-        {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = "netsh.exe",
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            }
-        };
-
-        process.StartInfo.ArgumentList.Add("wfp");
-        process.StartInfo.ArgumentList.Add("show");
-        process.StartInfo.ArgumentList.Add("netevents");
-        process.StartInfo.ArgumentList.Add("file=-");
-        process.StartInfo.ArgumentList.Add("remoteport=53");
-        process.StartInfo.ArgumentList.Add($"timewindow={windowSeconds.ToString(CultureInfo.InvariantCulture)}");
-
-        if (!process.Start())
-            throw new IOException("Could not start netsh.");
-
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-        Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
-        Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+        string outputPath = Path.Combine(Path.GetTempPath(), $"wfp-netevents-{Guid.NewGuid():N}.xml");
         try
         {
-            await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
-            string stdout = await stdoutTask.ConfigureAwait(false);
-            _ = await stderrTask.ConfigureAwait(false);
-            if (process.ExitCode != 0)
-                throw new NetshExitException(process.ExitCode);
-            return stdout;
+            using var process = new Process
+            {
+                StartInfo = new ProcessStartInfo
+                {
+                    FileName = "netsh.exe",
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    CreateNoWindow = true
+                }
+            };
+
+            process.StartInfo.ArgumentList.Add("wfp");
+            process.StartInfo.ArgumentList.Add("show");
+            process.StartInfo.ArgumentList.Add("netevents");
+            process.StartInfo.ArgumentList.Add($"file={outputPath}");
+            process.StartInfo.ArgumentList.Add("remoteport=53");
+            process.StartInfo.ArgumentList.Add($"timewindow={windowSeconds.ToString(CultureInfo.InvariantCulture)}");
+
+            if (!process.Start())
+                throw new IOException("Could not start netsh.");
+
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(timeout.Token);
+            Task<string> stderrTask = process.StandardError.ReadToEndAsync(timeout.Token);
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                _ = await stdoutTask.ConfigureAwait(false);
+                _ = await stderrTask.ConfigureAwait(false);
+                if (process.ExitCode != 0)
+                    throw new NetshExitException(process.ExitCode);
+
+                if (!File.Exists(outputPath))
+                    throw new IOException("netsh did not create its event output file.");
+
+                return await File.ReadAllTextAsync(outputPath, timeout.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
+                throw;
+            }
         }
-        catch (OperationCanceledException)
+        finally
         {
-            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            throw;
+            if (File.Exists(outputPath))
+                File.Delete(outputPath);
         }
     }
 

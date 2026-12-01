@@ -63,6 +63,8 @@ No ejecutes `--cycle` en producción como una prueba de build. Usa una máquina 
 
 `tests/LifecycleProbe` crea una ventana WPF para ejercitar el cierre de sesión/apagado simulado. Como referencia al proyecto principal, puede ejecutar el inicio de la app e intentar recuperar una clave API guardada en el perfil actual de Windows. Ejecútalo solo en un escritorio de prueba, con el Manager cerrado y sin credenciales de producción.
 
+El experimento manual [`wfp-dns-flow-identity.yml`](../.github/workflows/wfp-dns-flow-identity.yml) observa eventos WFP 5156 para consultas a servidores falsos ligados a loopback. Crea cuentas temporales, usa nombres `.invalid`, restaura la política de auditoría WFP y compara el DNS de adaptadores antes y después. No instala filtros WFP ni modifica DNS de adaptadores, NRPT, HOSTS o firewall. El evento 5156 expone PID y aplicación; el SID correlacionado es el token del proceso observado y no demuestra que un filtro identifique al solicitante original de DNS Client. Ver [`README del probe`](../tests/WfpDnsFlowIdentityProbe/README.md) para alcance y límites.
+
 ## Crear y verificar el instalador
 
 ```powershell
