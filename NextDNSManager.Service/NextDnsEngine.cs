@@ -601,22 +601,23 @@ internal sealed class NextDnsEngine
             };
         }
 
+        bool wanted = ReadSetting("Enabled") == "true";
+        DateTimeOffset? pauseUntil = ReadPauseUntilUtc();
+        bool isPaused = wanted && pauseUntil is { } deadline && deadline > DateTimeOffset.UtcNow;
         bool active = false;
-        if (ServiceExists("nextdns") && BrokerPolicy.OwnsCli)
+        if (wanted && !isPaused && ServiceExists("nextdns") && BrokerPolicy.OwnsCli)
         {
             ValidateOwnedCli();
             active = IsCliRunning() && _dns.IsActive;
         }
-        bool wanted = ReadSetting("Enabled") == "true";
-        DateTimeOffset? pauseUntil = ReadPauseUntilUtc();
-        bool isPaused = wanted && pauseUntil is { } deadline && deadline > DateTimeOffset.UtcNow;
+        bool pendingDnsRecovery = _dns.HasSnapshot;
         bool pauseCompleted = isPaused && !active && !_dns.HasSnapshot;
         string[] options = (ReadSetting("Configuration") ?? "").Split(':');
         return new BrokerResponse
         {
             Success = true, Active = active,
             State = isPaused ? (pauseCompleted ? "paused" : "attention") :
-                active ? "active" : (_dns.HasSnapshot ? "attention" : "inactive"),
+                active ? "active" : (pendingDnsRecovery ? "attention" : "inactive"),
             ProfileId = active || pauseCompleted ? BrokerPolicy.SavedProfile : null,
             ReportClientInfo = options.Length == 3 && bool.TryParse(options[1], out bool report) && report,
             SetupRouter = options.Length == 3 && bool.TryParse(options[2], out bool router) && router,
@@ -714,6 +715,8 @@ internal sealed class NextDnsEngine
             SetWanted(false);
             WritePauseUntilUtc(null);
             await _dns.DisableAsync(token).ConfigureAwait(false);
+            if (_dns.HasSnapshot)
+                throw new InvalidOperationException("La restauración DNS sigue pendiente; el servicio se conservó para reintentar cuando vuelva el adaptador.");
             if (!ServiceExists("nextdns") || !BrokerPolicy.OwnsCli) return;
             ValidateOwnedCli();
             // CLI uninstall calls ResetDNS (DHCP) unconditionally on Windows.

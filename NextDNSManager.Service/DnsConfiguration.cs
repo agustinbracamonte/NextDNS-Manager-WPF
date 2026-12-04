@@ -9,7 +9,7 @@ namespace NextDNSManager.Service;
 
 /// <summary>
 /// Redirects active network adapters to the local NextDNS engine and retains
-/// the pre-existing per-adapter DNS configuration until every restore verifies.
+/// the pre-existing per-adapter DNS configuration for every family still needing recovery.
 /// </summary>
 internal sealed class DnsConfiguration
 {
@@ -60,6 +60,31 @@ internal sealed class DnsConfiguration
             catch
             {
                 return false;
+            }
+        }
+    }
+
+    internal bool HasActiveLoopback
+    {
+        get
+        {
+            try
+            {
+                foreach (AdapterInfo adapter in EnumerateAdapters(upOnly: true))
+                {
+                    if (adapter.IPv4Supported &&
+                        DnsRestorePolicy.ContainsLoopback(ReadNameServers(adapter.InterfaceId, ipv6: false)))
+                        return true;
+                    if (adapter.IPv6Supported &&
+                        DnsRestorePolicy.ContainsLoopback(ReadNameServers(adapter.InterfaceId, ipv6: true)))
+                        return true;
+                }
+                return false;
+            }
+            catch
+            {
+                // Unknown adapter state is not evidence that DNS was restored.
+                return true;
             }
         }
     }
@@ -163,7 +188,7 @@ internal sealed class DnsConfiguration
             List<string> rollbackErrors;
             try
             {
-                rollbackErrors = await RestoreAdaptersAsync(touched, rollbackTimeout.Token).ConfigureAwait(false);
+                rollbackErrors = await RestoreAdaptersAsync(snapshot, touched, rollbackTimeout.Token).ConfigureAwait(false);
             }
             catch (Exception rollbackError)
             {
@@ -196,72 +221,170 @@ internal sealed class DnsConfiguration
         if (snapshot.Version != SnapshotVersion || snapshot.Adapters.Count == 0)
             throw new InvalidOperationException("La copia de seguridad DNS está vacía o tiene un formato incompatible; se conservó para revisión.");
 
-        List<string> failures = await RestoreAdaptersAsync(snapshot.Adapters, cancellationToken).ConfigureAwait(false);
-        if (failures.Count > 0)
-            throw new InvalidOperationException(
-                $"No se pudo restaurar la configuración DNS de todos los adaptadores. La copia de seguridad se conservó para reintentar. {string.Join("; ", failures)}");
-
-        using RegistryKey key = OpenPolicyKey(writable: true);
-        key.DeleteValue(SnapshotValueName, throwOnMissingValue: false);
-        key.Flush();
-    }
-
-    private static async Task<List<string>> RestoreAdaptersAsync(
-        IEnumerable<AdapterDnsSnapshot> snapshots,
-        CancellationToken cancellationToken)
-    {
+        var remaining = new List<AdapterDnsSnapshot>();
         var failures = new List<string>();
-        foreach (AdapterDnsSnapshot snapshot in snapshots)
+        foreach (AdapterDnsSnapshot saved in snapshot.Adapters)
         {
             cancellationToken.ThrowIfCancellationRequested();
             AdapterInfo? adapter;
-            try { adapter = FindAdapter(snapshot.InterfaceId); }
+            try { adapter = FindAdapter(saved.InterfaceId); }
             catch (Exception error) when (error is not OperationCanceledException)
             {
-                failures.Add($"{snapshot.InterfaceId}: no se pudo consultar el adaptador: {error.Message}");
+                remaining.Add(saved);
+                failures.Add($"{saved.InterfaceId}: no se pudo consultar el adaptador: {error.Message}");
                 continue;
             }
+
             if (adapter is null)
             {
-                failures.Add($"No se encontró el adaptador {snapshot.InterfaceId}.");
+                // A temporarily absent adapter remains recoverable, but must not
+                // prevent restoration of adapters that are currently present.
+                remaining.Add(saved);
                 continue;
             }
 
-            await RestoreFamilyAsync(adapter, snapshot, ipv6: false, cancellationToken, failures).ConfigureAwait(false);
-            await RestoreFamilyAsync(adapter, snapshot, ipv6: true, cancellationToken, failures).ConfigureAwait(false);
+            bool ipv4Pending = await RestoreFamilyAsync(adapter, saved, ipv6: false, cancellationToken, failures).ConfigureAwait(false);
+            bool ipv6Pending = await RestoreFamilyAsync(adapter, saved, ipv6: true, cancellationToken, failures).ConfigureAwait(false);
+            DnsPendingFamilies pending = DnsRestorePolicy.KeepPendingFamilies(
+                saved.IPv4Supported, ipv4Pending,
+                saved.IPv6Supported, ipv6Pending);
+            if (pending.Any)
+                remaining.Add(RetainPendingFamilies(saved, pending));
         }
-        return failures;
+
+        if (remaining.Count == 0)
+            DeleteSnapshot();
+        else
+        {
+            snapshot.Adapters = remaining;
+            WriteSnapshot(snapshot);
+        }
+
+        if (failures.Count > 0)
+            throw new InvalidOperationException(
+                $"No se pudo restaurar la configuración DNS de todos los adaptadores. La copia de seguridad se conservó para reintentar. {string.Join("; ", failures)}");
     }
 
-    private static async Task RestoreFamilyAsync(
+    private static async Task<bool> RestoreFamilyAsync(
         AdapterInfo adapter,
         AdapterDnsSnapshot snapshot,
         bool ipv6,
         CancellationToken cancellationToken,
         List<string> failures)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         string family = ipv6 ? "ipv6" : "ipv4";
         int? index = ipv6 ? adapter.IPv6Index : adapter.IPv4Index;
         bool supported = ipv6 ? snapshot.IPv6Supported : snapshot.IPv4Supported;
         string[] original = ipv6 ? snapshot.IPv6NameServers : snapshot.IPv4NameServers;
-        if (!supported) return;
-        if (index is null)
-        {
-            failures.Add($"No se obtuvo el índice {family} del adaptador {snapshot.InterfaceId}.");
-            return;
-        }
+        if (!supported) return false;
+        bool familyAvailable = index is not null && (ipv6 ? adapter.IPv6Supported : adapter.IPv4Supported);
+        if (!familyAvailable)
+            return true;
 
         try
         {
-            await RestoreAddressListAsync(family, index.Value, original, cancellationToken).ConfigureAwait(false);
             string[] actual = ReadNameServers(snapshot.InterfaceId, ipv6);
-            if (!AddressListsEqual(actual, original))
-                failures.Add($"Windows no confirmó la lista DNS {family} original del adaptador {snapshot.InterfaceId}.");
+            DnsRestoreDecision decision = DnsRestorePolicy.Classify(
+                true, familyAvailable, original, actual, ipv6);
+            if (decision is DnsRestoreDecision.AlreadyRestored or DnsRestoreDecision.ChangedExternally)
+                return false;
+            if (decision is DnsRestoreDecision.PendingUnavailable or DnsRestoreDecision.PendingUnconfirmedLoopback)
+                return true;
+
+            await RestoreAddressListAsync(family, index!.Value, original, cancellationToken).ConfigureAwait(false);
+            string[] restored = ReadNameServers(snapshot.InterfaceId, ipv6);
+            DnsRestoreDecision afterRestore = DnsRestorePolicy.Classify(
+                true, familyAvailable, original, restored, ipv6);
+            if (afterRestore is DnsRestoreDecision.AlreadyRestored)
+                return false;
+            if (afterRestore == DnsRestoreDecision.PendingUnconfirmedLoopback)
+                return true;
+
+            failures.Add($"Windows no confirmó la lista DNS {family} original del adaptador {snapshot.InterfaceId}.");
+            return true;
         }
         catch (Exception error) when (error is not OperationCanceledException)
         {
             failures.Add($"{family} {snapshot.InterfaceId}: {error.Message}");
+            return true;
         }
+    }
+
+    private static async Task<List<string>> RestoreAdaptersAsync(
+        SnapshotDocument snapshot,
+        IEnumerable<AdapterDnsSnapshot> adapters,
+        CancellationToken cancellationToken)
+    {
+        var failures = new List<string>();
+        foreach (AdapterDnsSnapshot saved in adapters)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            AdapterInfo? adapter;
+            try { adapter = FindAdapter(saved.InterfaceId); }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                failures.Add($"{saved.InterfaceId}: no se pudo consultar el adaptador: {error.Message}");
+                continue;
+            }
+
+            if (adapter is null)
+            {
+                failures.Add($"No se encontró el adaptador {saved.InterfaceId} durante la reversión.");
+                continue;
+            }
+
+            if (saved.IPv4Supported)
+            {
+                int countBefore = failures.Count;
+                bool pending = await RestoreFamilyAsync(adapter, saved, ipv6: false, cancellationToken, failures).ConfigureAwait(false);
+                if (pending && failures.Count == countBefore)
+                    failures.Add($"IPv4 {saved.InterfaceId}: la restauración sigue pendiente.");
+                if (!pending)
+                {
+                    saved.IPv4Supported = false;
+                    saved.IPv4NameServers = Array.Empty<string>();
+                }
+            }
+
+            if (saved.IPv6Supported)
+            {
+                int countBefore = failures.Count;
+                bool pending = await RestoreFamilyAsync(adapter, saved, ipv6: true, cancellationToken, failures).ConfigureAwait(false);
+                if (pending && failures.Count == countBefore)
+                    failures.Add($"IPv6 {saved.InterfaceId}: la restauración sigue pendiente.");
+                if (!pending)
+                {
+                    saved.IPv6Supported = false;
+                    saved.IPv6NameServers = Array.Empty<string>();
+                }
+            }
+        }
+
+        snapshot.Adapters.RemoveAll(adapter => !adapter.IPv4Supported && !adapter.IPv6Supported);
+        if (snapshot.Adapters.Count == 0)
+            DeleteSnapshot();
+        else
+            WriteSnapshot(snapshot);
+        return failures;
+    }
+
+    private static AdapterDnsSnapshot RetainPendingFamilies(
+        AdapterDnsSnapshot snapshot,
+        DnsPendingFamilies pending) => new()
+        {
+            InterfaceId = snapshot.InterfaceId,
+            IPv4Supported = pending.IPv4,
+            IPv6Supported = pending.IPv6,
+            IPv4NameServers = pending.IPv4 ? snapshot.IPv4NameServers : Array.Empty<string>(),
+            IPv6NameServers = pending.IPv6 ? snapshot.IPv6NameServers : Array.Empty<string>()
+        };
+
+    private static void DeleteSnapshot()
+    {
+        using RegistryKey key = OpenPolicyKey(writable: true);
+        key.DeleteValue(SnapshotValueName, throwOnMissingValue: false);
+        key.Flush();
     }
 
     private static async Task SetAddressAsync(

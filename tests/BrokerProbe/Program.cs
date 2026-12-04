@@ -56,6 +56,7 @@ internal static class Program
         await TestServiceStartupCoordinatorAsync().ConfigureAwait(false);
         TestServiceStartupBackoff();
         TestServiceReconcilePolicy();
+        TestDnsRestorePolicy();
         TestServiceRemovalRecovery();
         await TestTemporaryPauseAsync().ConfigureAwait(false);
         TestDiagnosticServiceRecord();
@@ -767,6 +768,48 @@ internal static class Program
               ServiceReconcilePolicy.ShouldDrainPendingImmediately(succeeded: true, pending: true) &&
               !ServiceReconcilePolicy.ShouldDrainPendingImmediately(succeeded: true, pending: false),
             "only a successful reconciliation immediately drains coalesced signals.");
+    }
+
+    private static void TestDnsRestorePolicy()
+    {
+        string[] original = ["1.1.1.1", "9.9.9.9"];
+        Check(DnsRestorePolicy.Classify(false, false, original, null, ipv6: false) ==
+              DnsRestoreDecision.PendingUnavailable,
+            "a missing USB adapter keeps its original DNS family pending without blocking other adapters.");
+        Check(DnsRestorePolicy.Classify(true, false, original, ["127.0.0.1"], ipv6: false) ==
+              DnsRestoreDecision.PendingUnavailable,
+            "an unavailable address family remains pending for a later reconciliation.");
+        Check(DnsRestorePolicy.Classify(true, true, original, ["127.0.0.1"], ipv6: false) ==
+              DnsRestoreDecision.RestoreOriginal,
+            "the original DNS list is restored while the family still points only to this manager's IPv4 loopback.");
+        Check(DnsRestorePolicy.Classify(true, true, original, original, ipv6: false) ==
+              DnsRestoreDecision.AlreadyRestored,
+            "a non-loopback original list already in place is confirmed without a DNS mutation.");
+        Check(DnsRestorePolicy.Classify(true, true, original, ["8.8.8.8"], ipv6: false) ==
+              DnsRestoreDecision.ChangedExternally,
+            "an external DNS change is left untouched instead of being overwritten by the snapshot.");
+        Check(DnsRestorePolicy.Classify(true, true, ["127.0.0.1"], ["127.0.0.1"], ipv6: false) ==
+              DnsRestoreDecision.PendingUnconfirmedLoopback,
+            "a saved Wi-Fi loopback value remains visible as unconfirmed recovery.");
+        Check(DnsRestorePolicy.Classify(true, true, ["2001:4860:4860::8888"], ["::1"], ipv6: true) ==
+              DnsRestoreDecision.RestoreOriginal,
+            "the IPv6 loopback is recognized as the manager's owned value for restoration.");
+
+        DnsPendingFamilies usbMissing = DnsRestorePolicy.KeepPendingFamilies(
+            ipv4Supported: true,
+            ipv4Pending: DnsRestorePolicy.IsPending(DnsRestorePolicy.Classify(false, false, original, null, ipv6: false)),
+            ipv6Supported: true,
+            ipv6Pending: DnsRestorePolicy.IsPending(DnsRestorePolicy.Classify(false, false, ["2001:4860:4860::8888"], null, ipv6: true)));
+        Check(usbMissing.Any && usbMissing.IPv4 && usbMissing.IPv6,
+            "both supported families stay in the snapshot while their adapter is absent.");
+
+        DnsPendingFamilies afterPartialRestore = DnsRestorePolicy.KeepPendingFamilies(
+            ipv4Supported: true,
+            ipv4Pending: false,
+            ipv6Supported: true,
+            ipv6Pending: true);
+        Check(afterPartialRestore.Any && !afterPartialRestore.IPv4 && afterPartialRestore.IPv6,
+            "the snapshot retains only an unconfirmed family after the other family is restored.");
     }
 
     private static void TestServiceRemovalRecovery()
