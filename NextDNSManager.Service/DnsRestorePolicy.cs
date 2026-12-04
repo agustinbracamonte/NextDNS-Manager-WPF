@@ -38,8 +38,11 @@ internal static class DnsRestorePolicy
                 : DnsRestoreDecision.AlreadyRestored;
         }
 
-        if (IsOnlyAddress(current, ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback))
-            return DnsRestoreDecision.RestoreOriginal;
+        // The manager writes loopback as the adapter's DNS server. If another
+        // resolver was added beside it, the manager's entry still needs removal;
+        // otherwise deactivation can leave DNS pointing at a stopped local CLI.
+        if (ContainsAddress(current, ipv6 ? IPAddress.IPv6Loopback : IPAddress.Loopback))
+            return current.Count == 1 ? DnsRestoreDecision.RestoreOriginal : DnsRestoreDecision.PendingUnconfirmedLoopback;
 
         return DnsRestoreDecision.ChangedExternally;
     }
@@ -60,10 +63,8 @@ internal static class DnsRestorePolicy
     internal static bool ContainsLoopback(IEnumerable<string> addresses) =>
         addresses.Any(address => IPAddress.TryParse(address, out IPAddress? parsed) && IPAddress.IsLoopback(parsed));
 
-    private static bool IsOnlyAddress(IReadOnlyList<string> addresses, IPAddress expected) =>
-        addresses.Count == 1 &&
-        IPAddress.TryParse(addresses[0], out IPAddress? parsed) &&
-        parsed.Equals(expected);
+    private static bool ContainsAddress(IReadOnlyList<string> addresses, IPAddress expected) =>
+        addresses.Any(address => IPAddress.TryParse(address, out IPAddress? parsed) && parsed.Equals(expected));
 
     private static bool AddressListsEqual(IReadOnlyList<string> left, IReadOnlyList<string> right)
     {

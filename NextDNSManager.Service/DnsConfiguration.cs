@@ -89,6 +89,22 @@ internal sealed class DnsConfiguration
         }
     }
 
+    internal bool HasActivePendingRecovery
+    {
+        get
+        {
+            try
+            {
+                SnapshotDocument? snapshot = ReadSnapshot();
+                if (snapshot is null) return false;
+                var active = EnumerateAdapters(upOnly: true);
+                return active.Any(adapter => snapshot.Adapters.Any(saved =>
+                    string.Equals(saved.InterfaceId, adapter.InterfaceId, StringComparison.OrdinalIgnoreCase)));
+            }
+            catch { return true; }
+        }
+    }
+
     internal async Task EnableAsync(CancellationToken cancellationToken)
     {
         await _mutationGate.WaitAsync(cancellationToken).ConfigureAwait(false);

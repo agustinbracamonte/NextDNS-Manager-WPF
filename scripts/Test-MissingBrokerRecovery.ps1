@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Esta prueba modifica servicios y solo puede ejecutarse en un runner aislado de GitHub Actions.' }
-$setup = Join-Path $env:GITHUB_WORKSPACE 'artifacts\NextDNS-Manager-2.3.4-Setup-x64.exe'
+$setup = Join-Path $env:GITHUB_WORKSPACE 'artifacts\NextDNS-Manager-2.3.5-Setup-x64.exe'
 $installDir = Join-Path $env:ProgramFiles 'NextDNS Manager'
 $brokerExe = Join-Path $installDir 'service\NextDNSManager.Service.exe'
 $cli = Join-Path $installDir 'nextdns.exe'

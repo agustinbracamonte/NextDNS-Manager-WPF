@@ -610,7 +610,7 @@ internal sealed class NextDnsEngine
             ValidateOwnedCli();
             active = IsCliRunning() && _dns.IsActive;
         }
-        bool pendingDnsRecovery = _dns.HasSnapshot;
+        bool pendingDnsRecovery = _dns.HasSnapshot && (wanted || _dns.HasActivePendingRecovery);
         bool pauseCompleted = isPaused && !active && !_dns.HasSnapshot;
         string[] options = (ReadSetting("Configuration") ?? "").Split(':');
         return new BrokerResponse

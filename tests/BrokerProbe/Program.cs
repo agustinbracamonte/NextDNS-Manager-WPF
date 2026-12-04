@@ -782,6 +782,9 @@ internal static class Program
         Check(DnsRestorePolicy.Classify(true, true, original, ["127.0.0.1"], ipv6: false) ==
               DnsRestoreDecision.RestoreOriginal,
             "the original DNS list is restored while the family still points only to this manager's IPv4 loopback.");
+        Check(DnsRestorePolicy.Classify(true, true, original, ["127.0.0.1", "8.8.8.8"], ipv6: false) ==
+              DnsRestoreDecision.PendingUnconfirmedLoopback,
+            "a mixed DNS list remains pending without overwriting an external server.");
         Check(DnsRestorePolicy.Classify(true, true, original, original, ipv6: false) ==
               DnsRestoreDecision.AlreadyRestored,
             "a non-loopback original list already in place is confirmed without a DNS mutation.");
